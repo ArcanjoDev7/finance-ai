@@ -61,10 +61,15 @@ class SupabaseWebClient {
     return _persistAuthSession(response.data);
   }
 
-  Future<AuthResult> signUp(String email, String password) async {
+  Future<AuthResult> signUp(
+    String email,
+    String password, {
+    String? redirectTo,
+  }) async {
     final config = _config;
     final response = await _dio.post<Map<String, dynamic>>(
       '${config.supabaseUrl}/auth/v1/signup',
+      queryParameters: redirectTo == null ? null : {'redirect_to': redirectTo},
       data: {'email': email, 'password': password},
       options: Options(headers: {'apikey': config.supabasePublishableKey}),
     );
@@ -76,6 +81,19 @@ class SupabaseWebClient {
       return const AuthResult(requiresEmailConfirmation: true);
     }
     return _persistAuthSession(response.data);
+  }
+
+  Future<void> resendConfirmationEmail(
+    String email, {
+    String? redirectTo,
+  }) async {
+    final config = _config;
+    await _dio.post<void>(
+      '${config.supabaseUrl}/auth/v1/resend',
+      queryParameters: redirectTo == null ? null : {'redirect_to': redirectTo},
+      data: {'type': 'signup', 'email': email},
+      options: Options(headers: {'apikey': config.supabasePublishableKey}),
+    );
   }
 
   Future<void> requestPasswordReset(

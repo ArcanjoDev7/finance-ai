@@ -5,9 +5,12 @@ import 'package:finance_ai/app/environment/app_environment.dart';
 import 'package:finance_ai/core/services/supabase_web_client.dart';
 import 'package:finance_ai/features/dashboard/presentation/pages/dashboard_preview_page.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:go_router/go_router.dart';
 
 const _passwordRecoveryRedirectUrl =
+    'https://arcanjodev7.github.io/finance-ai/';
+const _emailConfirmationRedirectUrl =
     'https://arcanjodev7.github.io/finance-ai/';
 
 class AuthGate extends StatefulWidget {
@@ -142,6 +145,7 @@ class _AuthPageState extends State<_AuthPage> {
   final _password = TextEditingController();
   Timer? _cooldownTimer;
   DateTime? _signupRetryAt;
+  String? _pendingConfirmationEmail;
   var _createAccount = false;
   var _loading = false;
 
@@ -183,17 +187,23 @@ class _AuthPageState extends State<_AuthPage> {
     setState(() => _loading = true);
     try {
       final result = _createAccount
-          ? await SupabaseWebClient.instance.signUp(email, _password.text)
+          ? await SupabaseWebClient.instance.signUp(
+              email,
+              _password.text,
+              redirectTo: _emailConfirmationRedirectUrl,
+            )
           : await SupabaseWebClient.instance.signIn(email, _password.text);
       if (!mounted) return;
       if (result.accessToken != null) {
         widget.onAuthenticated(result.accessToken!);
         return;
       }
-      _message(
-        'Conta criada. Confira seu e-mail para confirmar a conta e depois entre.',
-      );
-      setState(() => _createAccount = false);
+      setState(() {
+        _createAccount = false;
+        _pendingConfirmationEmail = email;
+      });
+      _startSignupCooldown(const Duration(seconds: 60));
+      _message('E-mail de confirmação enviado para $email.');
     } on DioException catch (error) {
       if (_createAccount && error.response?.statusCode == 429) {
         _startSignupCooldown(_retryAfter(error));
@@ -233,6 +243,37 @@ class _AuthPageState extends State<_AuthPage> {
       }
     } catch (_) {
       _message('Não foi possível enviar o link agora. Tente novamente.');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _resendConfirmation() async {
+    final email = _pendingConfirmationEmail;
+    if (email == null || _loading) return;
+    if (_signupBlocked) {
+      _message('Aguarde ${_cooldownSeconds}s antes de reenviar o e-mail.');
+      return;
+    }
+    setState(() => _loading = true);
+    try {
+      await SupabaseWebClient.instance.resendConfirmationEmail(
+        email,
+        redirectTo: _emailConfirmationRedirectUrl,
+      );
+      _startSignupCooldown(const Duration(seconds: 60));
+      _message('Novo e-mail de confirmação enviado para $email.');
+    } on DioException catch (error) {
+      if (error.response?.statusCode == 429) {
+        _startSignupCooldown(_retryAfter(error));
+        _message(
+          'Muitas solicitações. Aguarde o tempo indicado antes de reenviar.',
+        );
+      } else {
+        _message('Não foi possível reenviar o e-mail agora.');
+      }
+    } catch (_) {
+      _message('Não foi possível reenviar o e-mail agora.');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -287,9 +328,14 @@ class _AuthPageState extends State<_AuthPage> {
 
   void _message(String value) {
     if (mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(value)));
+      SemanticsService.sendAnnouncement(
+        WidgetsBinding.instance.platformDispatcher.views.first,
+        value,
+        TextDirection.ltr,
+      );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(value), duration: const Duration(seconds: 8)),
+      );
     }
   }
 
@@ -360,6 +406,18 @@ class _AuthPageState extends State<_AuthPage> {
                       if (_createAccount) ...[
                         const SizedBox(height: 18),
                         const _EmailConfirmationNotice(),
+                      ],
+                      if (_pendingConfirmationEmail != null) ...[
+                        const SizedBox(height: 18),
+                        _PendingEmailConfirmationNotice(
+                          email: _pendingConfirmationEmail!,
+                          resendLabel: _signupBlocked
+                              ? 'Reenviar em ${_cooldownSeconds}s'
+                              : 'Reenviar e-mail',
+                          onResend: _loading || _signupBlocked
+                              ? null
+                              : _resendConfirmation,
+                        ),
                       ],
                       const SizedBox(height: 26),
                       TextField(
@@ -628,6 +686,63 @@ class _EmailConfirmationNotice extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    ),
+  );
+}
+
+class _PendingEmailConfirmationNotice extends StatelessWidget {
+  const _PendingEmailConfirmationNotice({
+    required this.email,
+    required this.resendLabel,
+    required this.onResend,
+  });
+
+  final String email;
+  final String resendLabel;
+  final VoidCallback? onResend;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    container: true,
+    label: 'Confirmação de e-mail pendente para $email',
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xFF152C29),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF3DD6A0)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.outgoing_mail, color: Color(0xFF3DD6A0)),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Confirme seu e-mail',
+                    style: TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Enviamos uma mensagem para $email. Abra o link recebido e depois volte para entrar.',
+              style: const TextStyle(color: Colors.white70, height: 1.4),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: onResend,
+              icon: const Icon(Icons.refresh_rounded),
+              label: Text(resendLabel),
+            ),
+          ],
+        ),
       ),
     ),
   );

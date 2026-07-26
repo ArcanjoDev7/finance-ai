@@ -4,7 +4,6 @@
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait-primary",
   "background_color": "#0B0820",
   "theme_color": "#0B0820",
   "description": "Seu assistente financeiro pessoal com IA.",
