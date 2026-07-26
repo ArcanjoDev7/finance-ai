@@ -22,7 +22,9 @@
       const accessibleViewport =
         'width=device-width, initial-scale=1.0, viewport-fit=cover';
       const preserveAccessibilitySettings = () => {
-        document.documentElement.lang = 'pt-BR';
+        if (document.documentElement.lang !== 'pt-BR') {
+          document.documentElement.lang = 'pt-BR';
+        }
         const viewport = document.querySelector('meta[name="viewport"]');
         if (viewport && viewport.content !== accessibleViewport) {
           viewport.content = accessibleViewport;
