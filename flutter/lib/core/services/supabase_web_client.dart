@@ -38,6 +38,7 @@ class SupabaseWebClient {
   static const _refreshTokenKey = 'finance_ai_refresh_token';
   static const _profileNameKey = 'finance_ai_profile_name';
   static const _dashboardDraftKey = 'finance_ai_dashboard_draft';
+  static const _privacyPreferenceKey = 'finance_ai_hide_values';
   static const _appTourKey = 'finance_ai_app_tour_v1';
   final Dio _dio = Dio(
     BaseOptions(
@@ -289,6 +290,16 @@ class SupabaseWebClient {
       // Local sign-out already succeeded.
     }
   }
+
+  Future<bool> loadPrivacyPreference(String token) async =>
+      await _storage.read(key: _scopedKey(_privacyPreferenceKey, token)) ==
+      'true';
+
+  Future<void> savePrivacyPreference(String token, bool hidden) =>
+      _storage.write(
+        key: _scopedKey(_privacyPreferenceKey, token),
+        value: hidden.toString(),
+      );
 
   Future<String?> loadCachedProfileName(String token) =>
       _storage.read(key: _scopedKey(_profileNameKey, token));

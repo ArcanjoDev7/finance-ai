@@ -1,0 +1,86 @@
+name: Validate pull request
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  flutter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub
+
+  edge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 'v2.9.6'
+      - name: Check and bundle configured Edge Functions
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import subprocess
+          import tomllib
+
+          project = Path("supabase")
+          with (project / "config.toml").open("rb") as config:
+              functions = tomllib.load(config)["functions"]
+          for name, settings in functions.items():
+              if not settings.get("enabled", True):
+                  continue
+              source = project / settings.get("entrypoint", f"functions/{name}/index.ts")
+              output = Path(os.environ["RUNNER_TEMP"]) / f"edge-{name}.js"
+              subprocess.run(["deno", "check", str(source)], check=True)
+              subprocess.run(["deno", "bundle", str(source), "--output", str(output)], check=True)
+          PY
+      - run: deno test supabase/functions
+
+  database:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: finance_qa
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply migrations and run financial regression
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          psql_in_service() {
+            docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d finance_qa -v ON_ERROR_STOP=1 "$@"
+          }
+          psql_in_service -f - < supabase/regression/bootstrap.sql
+          for migration in supabase/migrations/*.sql; do
+            echo "Applying $migration"
+            psql_in_service --single-transaction -f - < "$migration"
+          done
+          psql_in_service -f - < supabase/regression/finance_integrity.sql

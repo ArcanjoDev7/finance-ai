@@ -8,6 +8,7 @@ class ChatPage extends StatefulWidget {
     super.key,
     required this.session,
     required this.accessToken,
+    required this.hideValues,
     required this.onTransactionCreated,
     required this.onInvestmentCreated,
     required this.onCryptoCreated,
@@ -15,6 +16,7 @@ class ChatPage extends StatefulWidget {
   });
   final ChatSessionState session;
   final String accessToken;
+  final bool hideValues;
   final ValueChanged<FinanceEntry> onTransactionCreated;
   final ValueChanged<InvestmentItem> onInvestmentCreated;
   final ValueChanged<CryptoItem> onCryptoCreated;
@@ -333,6 +335,16 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   @override
+  void didUpdateWidget(covariant ChatPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.hideValues && widget.hideValues) {
+      _inputFocus.unfocus();
+    } else if (oldWidget.hideValues && !widget.hideValues) {
+      _scrollToLatestMessage();
+    }
+  }
+
+  @override
   void dispose() {
     _input.removeListener(_onInputChanged);
     _input.dispose();
@@ -419,7 +431,9 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _send([String? suggestion]) async {
     final text = (suggestion ?? _input.text).trim();
-    if (text.isEmpty || _sending || text.length > 2000) return;
+    if (widget.hideValues || text.isEmpty || _sending || text.length > 2000) {
+      return;
+    }
     final session = widget.session;
     setState(() => session.sending = true);
     try {
@@ -710,71 +724,87 @@ class _ChatPageState extends State<ChatPage> {
             ],
           ),
         ),
-        Expanded(
-          child: _messages.isEmpty
-              ? _Empty(onStartCommand: _startCommand)
-              : ListView(
-                  controller: _messagesController,
-                  padding: EdgeInsets.symmetric(horizontal: compact ? 16 : 28),
-                  children: _messages
-                      .map((message) => _Bubble(message: message))
-                      .toList(),
+        if (widget.hideValues)
+          const Expanded(
+            child: Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'Mensagens ocultas pelo modo de privacidade.',
+                  textAlign: TextAlign.center,
                 ),
-        ),
-        if (_sending) const LinearProgressIndicator(minHeight: 2),
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            compact ? 12 : 24,
-            8,
-            compact ? 12 : 24,
-            compact ? 12 : 24,
+              ),
+            ),
+          )
+        else ...[
+          Expanded(
+            child: _messages.isEmpty
+                ? _Empty(onStartCommand: _startCommand)
+                : ListView(
+                    controller: _messagesController,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 16 : 28,
+                    ),
+                    children: _messages
+                        .map((message) => _Bubble(message: message))
+                        .toList(),
+                  ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (commandSuggestions.isNotEmpty) ...[
-                _CommandSuggestions(
-                  commands: commandSuggestions,
-                  onSelected: _selectCommand,
-                ),
-                const SizedBox(height: 8),
-              ],
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _input,
-                      focusNode: _inputFocus,
-                      keyboardType: TextInputType.multiline,
-                      textInputAction: TextInputAction.newline,
-                      minLines: 1,
-                      maxLines: 5,
-                      maxLength: 2000,
-                      decoration: const InputDecoration(
-                        prefixIcon: Icon(Icons.alternate_email_rounded),
-                        hintText: 'Digite @ para ver os comandos',
-                        counterText: '',
+          if (_sending) const LinearProgressIndicator(minHeight: 2),
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              compact ? 12 : 24,
+              8,
+              compact ? 12 : 24,
+              compact ? 12 : 24,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (commandSuggestions.isNotEmpty) ...[
+                  _CommandSuggestions(
+                    commands: commandSuggestions,
+                    onSelected: _selectCommand,
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _input,
+                        focusNode: _inputFocus,
+                        keyboardType: TextInputType.multiline,
+                        textInputAction: TextInputAction.newline,
+                        minLines: 1,
+                        maxLines: 5,
+                        maxLength: 2000,
+                        decoration: const InputDecoration(
+                          prefixIcon: Icon(Icons.alternate_email_rounded),
+                          hintText: 'Digite @ para ver os comandos',
+                          counterText: '',
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  if (compact)
-                    IconButton.filled(
-                      onPressed: _sending ? null : _send,
-                      tooltip: 'Enviar',
-                      icon: const Icon(Icons.arrow_upward),
-                    )
-                  else
-                    FilledButton.icon(
-                      onPressed: _sending ? null : _send,
-                      icon: const Icon(Icons.arrow_upward),
-                      label: const Text('Enviar'),
-                    ),
-                ],
-              ),
-            ],
+                    const SizedBox(width: 12),
+                    if (compact)
+                      IconButton.filled(
+                        onPressed: _sending ? null : _send,
+                        tooltip: 'Enviar',
+                        icon: const Icon(Icons.arrow_upward),
+                      )
+                    else
+                      FilledButton.icon(
+                        onPressed: _sending ? null : _send,
+                        icon: const Icon(Icons.arrow_upward),
+                        label: const Text('Enviar'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
           ),
-        ),
+        ],
       ],
     );
   }
