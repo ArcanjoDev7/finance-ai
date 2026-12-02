@@ -206,7 +206,10 @@ class DashboardPreviewPage extends StatefulWidget {
 
 class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
-  bool _hideValues = false;
+  final _transactionSearch = TextEditingController();
+  bool _hideValues = true;
+  bool _privacyReady = false;
+  Future<void> _privacyWrite = Future<void>.value();
   bool _sidebarCollapsed = false;
   FinancePage _page = FinancePage.dashboard;
   String _profileName = 'Minha conta';
@@ -229,10 +232,61 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
     _restoreAccountState();
   }
 
+  @override
+  void dispose() {
+    _transactionSearch.dispose();
+    super.dispose();
+  }
+
+  Future<void> _restorePrivacy(String token) async {
+    var hidden = true;
+    try {
+      hidden = await SupabaseWebClient.instance.loadPrivacyPreference(token);
+    } catch (_) {
+      // Keep financial values hidden if the saved preference is unavailable.
+    }
+    if (!mounted) return;
+    setState(() {
+      _hideValues = hidden;
+      _privacyReady = true;
+    });
+  }
+
+  void _togglePrivacy() {
+    if (!_privacyReady) return;
+    final hidden = !_hideValues;
+    final token = _accountToken;
+    setState(() => _hideValues = hidden);
+    _privacyWrite = _privacyWrite.then((_) async {
+      try {
+        await SupabaseWebClient.instance.savePrivacyPreference(token, hidden);
+      } catch (_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Não foi possível guardar a preferência de privacidade.',
+            ),
+          ),
+        );
+      }
+    });
+  }
+
+  void _searchTransactions(String term) {
+    final query = term.trim();
+    _transactionSearch.value = TextEditingValue(
+      text: query,
+      selection: TextSelection.collapsed(offset: query.length),
+    );
+    _go(FinancePage.transactions);
+  }
+
   Future<void> _restoreAccountState() async {
     final token = widget.accessToken;
     if (!mounted) return;
     await Future.wait([
+      _restorePrivacy(token),
       _restoreDashboard(token),
       _restoreProfile(token),
       _restoreReserveGoal(token),
@@ -934,7 +988,9 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
   Future<void> _editReserveGoal() async {
     final target = await showDialog<int>(
       context: context,
-      builder: (_) => _ReserveGoalDialog(initialMinor: _reserveTargetMinor),
+      builder: (_) => _ReserveGoalDialog(
+        initialMinor: _hideValues ? null : _reserveTargetMinor,
+      ),
     );
     if (target == null || !mounted) return;
     try {
@@ -1077,6 +1133,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       ),
       FinancePage.transactions => _TransactionsPage(
         entries: _timelineEntries,
+        searchController: _transactionSearch,
         hideValues: _hideValues,
         onAdd: _showEntryForm,
       ),
@@ -1113,7 +1170,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
         sidebarCollapsed: _sidebarCollapsed,
         profileName: _profileName,
         profileInitials: _profileInitials,
-        onTogglePrivacy: () => setState(() => _hideValues = !_hideValues),
+        onTogglePrivacy: _togglePrivacy,
         onToggleSidebar: () =>
             setState(() => _sidebarCollapsed = !_sidebarCollapsed),
         onResetAccount: _confirmAccountReset,
@@ -1144,8 +1201,9 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
         page: _page,
         hideValues: _hideValues,
         profileInitials: _profileInitials,
-        onTogglePrivacy: () => setState(() => _hideValues = !_hideValues),
+        onTogglePrivacy: _togglePrivacy,
         onProfile: () => _go(FinancePage.settings),
+        onSearch: _searchTransactions,
         mobile: mobile,
         onMenu: desktop || mobile
             ? null
@@ -1186,6 +1244,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
                             child: ChatPage(
                               session: _chatSession,
                               accessToken: _accountToken,
+                              hideValues: _hideValues,
                               onTransactionCreated: _addEntry,
                               onInvestmentCreated: _addInvestment,
                               onCryptoCreated: _addCrypto,
@@ -1247,6 +1306,7 @@ class _TopBar extends StatelessWidget implements PreferredSizeWidget {
     required this.profileInitials,
     required this.onTogglePrivacy,
     required this.onProfile,
+    required this.onSearch,
     required this.mobile,
     this.onMenu,
   });
@@ -1255,6 +1315,7 @@ class _TopBar extends StatelessWidget implements PreferredSizeWidget {
   final String profileInitials;
   final VoidCallback onTogglePrivacy;
   final VoidCallback onProfile;
+  final ValueChanged<String> onSearch;
   final bool mobile;
   final VoidCallback? onMenu;
   @override
@@ -1274,6 +1335,8 @@ class _TopBar extends StatelessWidget implements PreferredSizeWidget {
         SizedBox(
           width: 280,
           child: TextField(
+            textInputAction: TextInputAction.search,
+            onSubmitted: onSearch,
             decoration: const InputDecoration(
               isDense: true,
               prefixIcon: Icon(Icons.search),
@@ -1640,43 +1703,45 @@ class _DashboardContent extends StatelessWidget {
             onPressed: () => onNavigate(FinancePage.reports),
             child: const Text('Relatório completo'),
           ),
-          child: LayoutBuilder(
-            builder: (context, box) => box.maxWidth >= 860
-                ? Row(
-                    children: [
-                      Expanded(
-                        flex: 3,
-                        child: _CashflowChart(
-                          income: monthlyIncome / 100,
-                          expense: monthlyExpense / 100,
+          child: hideValues
+              ? const Text('Gráficos ocultos pelo modo de privacidade.')
+              : LayoutBuilder(
+                  builder: (context, box) => box.maxWidth >= 860
+                      ? Row(
+                          children: [
+                            Expanded(
+                              flex: 3,
+                              child: _CashflowChart(
+                                income: monthlyIncome / 100,
+                                expense: monthlyExpense / 100,
+                              ),
+                            ),
+                            const SizedBox(width: 24),
+                            Expanded(
+                              flex: 2,
+                              child: _AllocationSummary(
+                                investments: investmentMinor / 100,
+                                available: cash / 100,
+                                hideValues: hideValues,
+                              ),
+                            ),
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            _CashflowChart(
+                              income: monthlyIncome / 100,
+                              expense: monthlyExpense / 100,
+                            ),
+                            const SizedBox(height: 24),
+                            _AllocationSummary(
+                              investments: investmentMinor / 100,
+                              available: cash / 100,
+                              hideValues: hideValues,
+                            ),
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        flex: 2,
-                        child: _AllocationSummary(
-                          investments: investmentMinor / 100,
-                          available: cash / 100,
-                          hideValues: hideValues,
-                        ),
-                      ),
-                    ],
-                  )
-                : Column(
-                    children: [
-                      _CashflowChart(
-                        income: monthlyIncome / 100,
-                        expense: monthlyExpense / 100,
-                      ),
-                      const SizedBox(height: 24),
-                      _AllocationSummary(
-                        investments: investmentMinor / 100,
-                        available: cash / 100,
-                        hideValues: hideValues,
-                      ),
-                    ],
-                  ),
-          ),
+                ),
         ),
         const SizedBox(height: 18),
         _Panel(
@@ -2078,18 +2143,33 @@ class _TransactionsPage extends StatefulWidget {
   const _TransactionsPage({
     required this.entries,
     required this.hideValues,
+    required this.searchController,
     required this.onAdd,
   });
   final List<FinanceEntry> entries;
   final bool hideValues;
+  final TextEditingController searchController;
   final Future<void> Function({EntryKind kind}) onAdd;
   @override
   State<_TransactionsPage> createState() => _TransactionsPageState();
 }
 
 class _TransactionsPageState extends State<_TransactionsPage> {
-  String _query = '';
   String _filter = 'all';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.searchController.addListener(_onSearchChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.searchController.removeListener(_onSearchChanged);
+    super.dispose();
+  }
+
+  void _onSearchChanged() => setState(() {});
 
   bool _matchesFilter(FinanceEntry entry) => switch (_filter) {
     'income' => entry.kind == EntryKind.income,
@@ -2104,12 +2184,13 @@ class _TransactionsPageState extends State<_TransactionsPage> {
 
   @override
   Widget build(BuildContext context) {
+    final term = widget.searchController.text.trim().toLowerCase();
     final items = widget.entries
         .where(
           (entry) =>
               _matchesFilter(entry) &&
               ('${entry.description} ${entry.category}').toLowerCase().contains(
-                _query.toLowerCase(),
+                term,
               ),
         )
         .toList();
@@ -2136,7 +2217,7 @@ class _TransactionsPageState extends State<_TransactionsPage> {
               SizedBox(
                 width: 290,
                 child: TextField(
-                  onChanged: (value) => setState(() => _query = value),
+                  controller: widget.searchController,
                   decoration: const InputDecoration(
                     prefixIcon: Icon(Icons.search),
                     hintText: 'Buscar descrição ou categoria',
@@ -2543,12 +2624,13 @@ class _GoalsPage extends StatelessWidget {
                     child: Stack(
                       alignment: Alignment.center,
                       children: [
-                        CircularProgressIndicator(
-                          value: progress,
-                          strokeWidth: 18,
-                          backgroundColor: const Color(0xFF342E3D),
-                          color: AppColors.brand,
-                        ),
+                        if (!hideValues)
+                          CircularProgressIndicator(
+                            value: progress,
+                            strokeWidth: 18,
+                            backgroundColor: const Color(0xFF342E3D),
+                            color: AppColors.brand,
+                          ),
                         Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
@@ -2653,13 +2735,17 @@ class _CardsPage extends StatelessWidget {
                   'Fechamento: ${closingDay == 31 ? 'último dia do mês' : 'dia $closingDay'}',
                 ),
               ),
-              const SizedBox(height: 12),
-              LinearProgressIndicator(value: (invoice / limit).clamp(0.0, 1.0)),
-              const SizedBox(height: 8),
-              const Text(
-                'Limite de referência: R\$ 5.000,00',
-                style: TextStyle(color: Colors.white70),
-              ),
+              if (!hideValues) ...[
+                const SizedBox(height: 12),
+                LinearProgressIndicator(
+                  value: (invoice / limit).clamp(0.0, 1.0),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Limite de referência: R\$ 5.000,00',
+                  style: TextStyle(color: Colors.white70),
+                ),
+              ],
             ],
           ),
         ),
@@ -3145,14 +3231,15 @@ class _ReportRow extends StatelessWidget {
       child: Row(
         children: [
           Expanded(child: Text(label)),
-          SizedBox(
-            width: compact ? 64 : 130,
-            child: LinearProgressIndicator(
-              value: value <= 0 ? 0 : (value / 10000).clamp(0.0, 1.0),
-              color: color,
-              backgroundColor: const Color(0xFF342E3D),
+          if (!hideValues)
+            SizedBox(
+              width: compact ? 64 : 130,
+              child: LinearProgressIndicator(
+                value: value <= 0 ? 0 : (value / 10000).clamp(0.0, 1.0),
+                color: color,
+                backgroundColor: const Color(0xFF342E3D),
+              ),
             ),
-          ),
           SizedBox(width: compact ? 8 : 16),
           _FinancialValue(
             value: value,
