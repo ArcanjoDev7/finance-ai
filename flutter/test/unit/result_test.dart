@@ -4,6 +4,27 @@ import 'package:finance_ai/features/dashboard/presentation/pages/dashboard_previ
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('The open invoice follows the closing day and clamps short months', () {
+    final (start, end) = financeInvoicePeriod(
+      DateTime.utc(2026, 12, 2, 15),
+      10,
+    );
+    expect(start, DateTime.utc(2026, 11, 11));
+    expect(end, DateTime.utc(2026, 12, 11));
+    final (nextStart, nextEnd) = financeInvoicePeriod(
+      DateTime.utc(2026, 12, 11, 3),
+      10,
+    );
+    expect(nextStart, end);
+    expect(nextEnd, DateTime.utc(2027, 1, 11));
+    final (februaryStart, februaryEnd) = financeInvoicePeriod(
+      DateTime.utc(2026, 2, 1, 3),
+      31,
+    );
+    expect(februaryStart, DateTime.utc(2026, 2, 1));
+    expect(februaryEnd, DateTime.utc(2026, 3, 1));
+  });
+
   test('Result routes a success to the success branch', () {
     const result = Success<int>(42);
 
@@ -12,7 +33,7 @@ void main() {
     expect(value, 42);
   });
 
-  test('Chat history lives only in the current dashboard session', () {
+  test('Chat session holds visible messages and its server identifier', () {
     final openSession = ChatSessionState();
     openSession.messages.add(const ChatMessage('Mensagem da sessão'));
 

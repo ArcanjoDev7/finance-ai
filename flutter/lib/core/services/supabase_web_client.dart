@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
 import 'package:finance_ai/app/environment/app_environment.dart';
@@ -38,7 +39,14 @@ class SupabaseWebClient {
   static const _profileNameKey = 'finance_ai_profile_name';
   static const _dashboardDraftKey = 'finance_ai_dashboard_draft';
   static const _appTourKey = 'finance_ai_app_tour_v1';
-  final Dio _dio = Dio();
+  final Dio _dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 12),
+      receiveTimeout: const Duration(seconds: 55),
+    ),
+  );
+  Future<String?>? _refreshing;
+  int _sessionRevision = 0;
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
   AppEnvironmentConfig get _config {
@@ -139,6 +147,7 @@ class SupabaseWebClient {
   }
 
   Future<void> clearStoredSession() async {
+    _sessionRevision++;
     await _storage.delete(key: _sessionKey);
     await _storage.delete(key: _refreshTokenKey);
   }
@@ -149,20 +158,29 @@ class SupabaseWebClient {
     if (accessToken == null || refreshToken == null) {
       throw StateError('Sessão não retornada.');
     }
-    await _storage.write(key: _sessionKey, value: accessToken);
+    _sessionRevision++;
     await _storage.write(key: _refreshTokenKey, value: refreshToken);
+    await _storage.write(key: _sessionKey, value: accessToken);
     return AuthResult(accessToken: accessToken, refreshToken: refreshToken);
   }
 
   Future<String?> restoredSession() async {
     final accessToken = await _storage.read(key: _sessionKey);
-    if (accessToken == null) return null;
-    if (!_expiresSoon(accessToken)) return accessToken;
-    final refreshToken = await _storage.read(key: _refreshTokenKey);
-    if (refreshToken == null) {
-      await signOut();
-      return null;
+    if (accessToken == null || !_expiresSoon(accessToken)) return accessToken;
+    final refreshing = _refreshing;
+    if (refreshing != null) return refreshing;
+    final attempt = _refreshSession(accessToken, _sessionRevision);
+    _refreshing = attempt;
+    try {
+      return await attempt;
+    } finally {
+      if (identical(_refreshing, attempt)) _refreshing = null;
     }
+  }
+
+  Future<String?> _refreshSession(String accessToken, int revision) async {
+    final refreshToken = await _storage.read(key: _refreshTokenKey);
+    if (refreshToken == null) return accessToken;
     try {
       final config = _config;
       final response = await _dio.post<Map<String, dynamic>>(
@@ -170,11 +188,43 @@ class SupabaseWebClient {
         data: {'refresh_token': refreshToken},
         options: Options(headers: {'apikey': config.supabasePublishableKey}),
       );
+      final stored = await _storage.read(key: _sessionKey);
+      if (revision != _sessionRevision || stored != accessToken) return stored;
       return (await _persistAuthSession(response.data)).accessToken;
-    } catch (_) {
-      await signOut();
-      return null;
+    } on DioException catch (error) {
+      final stored = await _storage.read(key: _sessionKey);
+      if (revision != _sessionRevision || stored != accessToken) return stored;
+      final body = error.response?.data;
+      final code = body is Map ? body['error_code'] ?? body['code'] : null;
+      final rejected = const {
+        'refresh_token_not_found',
+        'refresh_token_already_used',
+        'session_not_found',
+        'session_expired',
+        'user_not_found',
+      }.contains(code);
+      if (rejected &&
+          await _storage.read(key: _refreshTokenKey) == refreshToken) {
+        if (revision == _sessionRevision &&
+            await _storage.read(key: _sessionKey) == accessToken) {
+          await clearStoredSession();
+          return null;
+        }
+      }
+      return await _storage.read(key: _sessionKey);
     }
+  }
+
+  static String newRequestId() {
+    final random = Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
   bool _expiresSoon(String token) {
@@ -195,7 +245,7 @@ class SupabaseWebClient {
     }
   }
 
-  String _userIdFromToken(String token) {
+  String userIdFromToken(String token) {
     try {
       final parts = token.split('.');
       if (parts.length != 3) throw const FormatException('Invalid JWT');
@@ -215,16 +265,18 @@ class SupabaseWebClient {
   }
 
   String _scopedKey(String baseKey, String token) =>
-      '${baseKey}_${_userIdFromToken(token)}';
+      '${baseKey}_${userIdFromToken(token)}';
 
   Future<void> signOut() async {
     final accessToken = await _storage.read(key: _sessionKey);
     final config = AppEnvironmentConfig.fromBuild();
+    await clearStoredSession();
 
     try {
       if (accessToken != null && config.hasSupabaseConfiguration) {
         await _dio.post<void>(
           '${config.supabaseUrl}/auth/v1/logout',
+          queryParameters: {'scope': 'local'},
           options: Options(
             headers: {
               'apikey': config.supabasePublishableKey,
@@ -233,17 +285,8 @@ class SupabaseWebClient {
           ),
         );
       }
-    } catch (_) {
-      // Local sign-out must still succeed when the network is unavailable.
-    } finally {
-      await clearStoredSession();
-      if (accessToken != null) {
-        await _storage.delete(key: _scopedKey(_profileNameKey, accessToken));
-        await clearLocalDashboard(accessToken);
-      }
-      // Remove values written by versions that did not isolate caches by user.
-      await _storage.delete(key: _profileNameKey);
-      await _storage.delete(key: _dashboardDraftKey);
+    } on DioException {
+      // Local sign-out already succeeded.
     }
   }
 
@@ -262,7 +305,7 @@ class SupabaseWebClient {
       '${config.supabaseUrl}/rest/v1/profiles',
       queryParameters: {
         'select': 'full_name',
-        'user_id': 'eq.${_userIdFromToken(token)}',
+        'user_id': 'eq.${userIdFromToken(token)}',
         'deleted_at': 'is.null',
       },
       options: Options(
@@ -295,7 +338,7 @@ class SupabaseWebClient {
       throw ArgumentError.value(name, 'name', 'O nome não pode ficar vazio.');
     }
     final config = _config;
-    final userId = _userIdFromToken(token);
+    final userId = userIdFromToken(token);
     await _dio.post<void>(
       '${config.supabaseUrl}/rest/v1/profiles',
       queryParameters: {'on_conflict': 'user_id'},
@@ -314,27 +357,205 @@ class SupabaseWebClient {
     );
   }
 
+  Options _restOptions(String token) => Options(
+    headers: {
+      'apikey': _config.supabasePublishableKey,
+      'Authorization': 'Bearer $token',
+    },
+  );
+
+  Future<List<Map<String, dynamic>>> _loadRows(
+    String token,
+    String table,
+    Map<String, Object> filters,
+  ) async {
+    final rows = <Map<String, dynamic>>[];
+    String? after;
+    while (true) {
+      final response = await _dio.get<List<dynamic>>(
+        '${_config.supabaseUrl}/rest/v1/$table',
+        queryParameters: {
+          ...filters,
+          'user_id': 'eq.${userIdFromToken(token)}',
+          'deleted_at': 'is.null',
+          'order': 'id.asc',
+          'limit': 500,
+          if (after != null) 'id': 'gt.$after',
+        },
+        options: _restOptions(token),
+      );
+      final page = response.data ?? const [];
+      if (page.isEmpty) return rows;
+      final mapped = page.cast<Map<String, dynamic>>();
+      rows.addAll(mapped);
+      after = mapped.last['id'] as String;
+    }
+  }
+
   Future<List<Map<String, dynamic>>> loadTimeline(String token) async {
-    final config = _config;
-    final response = await _dio.get<List<dynamic>>(
-      '${config.supabaseUrl}/rest/v1/transactions',
+    return _loadRows(token, 'transactions', {
+      'select':
+          'id,description,amount_minor,transaction_type,occurred_at,payment_method,metadata',
+      'currency_code': 'eq.BRL',
+      'status': 'eq.paid',
+    });
+  }
+
+  Future<int> loadOpeningBalance(String token) async {
+    final rows = await _loadRows(token, 'accounts', {
+      'select': 'id,opening_balance_minor',
+      'currency_code': 'eq.BRL',
+    });
+    return rows.fold<int>(
+      0,
+      (sum, row) => sum + (row['opening_balance_minor'] as num).toInt(),
+    );
+  }
+
+  Future<int> loadCardClosingDay(String token) async {
+    final rows = await _loadRows(token, 'profiles', {
+      'select': 'id,card_closing_day',
+    });
+    return (rows.firstOrNull?['card_closing_day'] as num?)?.toInt() ?? 31;
+  }
+
+  Future<void> saveCardClosingDay(String token, int day) async {
+    await _dio.patch<void>(
+      '${_config.supabaseUrl}/rest/v1/profiles',
       queryParameters: {
-        'select':
-            'id,description,amount_minor,transaction_type,occurred_at,metadata',
-        'order': 'occurred_at.desc',
+        'user_id': 'eq.${userIdFromToken(token)}',
         'deleted_at': 'is.null',
       },
-      options: Options(
-        headers: {
-          'apikey': config.supabasePublishableKey,
-          'Authorization': 'Bearer $token',
-        },
+      data: {'card_closing_day': day},
+      options: _restOptions(token),
+    );
+  }
+
+  static const _reserveGoalName = 'Reserva e renda fixa';
+
+  Future<Map<String, dynamic>?> loadReserveGoal(String token) async {
+    final rows = await _loadRows(token, 'goals', {
+      'select': 'id,target_amount_minor,updated_at',
+      'name': 'eq.$_reserveGoalName',
+      'status': 'eq.active',
+      'currency_code': 'eq.BRL',
+    });
+    rows.sort(
+      (left, right) => (right['updated_at'] as String).compareTo(
+        left['updated_at'] as String,
       ),
     );
-    return (response.data ?? const [])
-        .whereType<Map>()
-        .map((item) => Map<String, dynamic>.from(item))
-        .toList();
+    return rows.firstOrNull;
+  }
+
+  Future<void> saveReserveGoal(
+    String token,
+    int amountMinor, {
+    String? id,
+  }) async {
+    final url = '${_config.supabaseUrl}/rest/v1/goals';
+    final data = {'target_amount_minor': amountMinor};
+    if (id != null) {
+      await _dio.patch<void>(
+        url,
+        queryParameters: {
+          'id': 'eq.$id',
+          'user_id': 'eq.${userIdFromToken(token)}',
+        },
+        data: data,
+        options: _restOptions(token),
+      );
+    } else {
+      await _dio.post<void>(
+        url,
+        data: {
+          ...data,
+          'user_id': userIdFromToken(token),
+          'name': _reserveGoalName,
+          'currency_code': 'BRL',
+        },
+        options: _restOptions(token),
+      );
+    }
+  }
+
+  Future<Map<String, String>?> loadPendingChat(String token) async {
+    final value = await _storage.read(
+      key: _scopedKey('finance_ai_pending_chat', token),
+    );
+    if (value == null) return null;
+    final decoded = jsonDecode(value);
+    return decoded is Map<String, dynamic>
+        ? decoded.cast<String, String>()
+        : null;
+  }
+
+  Future<void> savePendingChat(String token, String message, String id) =>
+      _storage.write(
+        key: _scopedKey('finance_ai_pending_chat', token),
+        value: jsonEncode({'message': message, 'id': id}),
+      );
+
+  Future<void> clearPendingChat(String token, String id) async {
+    if ((await loadPendingChat(token))?['id'] == id) {
+      await _storage.delete(key: _scopedKey('finance_ai_pending_chat', token));
+    }
+  }
+
+  Future<String?> loadMostRecentChatId(String token) async {
+    final response = await _dio.get<List<dynamic>>(
+      '${_config.supabaseUrl}/rest/v1/chat_sessions',
+      queryParameters: {
+        'select': 'id',
+        'user_id': 'eq.${userIdFromToken(token)}',
+        'deleted_at': 'is.null',
+        'last_message_at': 'not.is.null',
+        'order': 'last_message_at.desc,id.asc',
+        'limit': 1,
+      },
+      options: _restOptions(token),
+    );
+    final session = (response.data ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .firstOrNull;
+    return session?['id'] as String?;
+  }
+
+  Future<List<Map<String, dynamic>>> loadChatMessages(
+    String token,
+    String sessionId,
+  ) async {
+    final rows = await _loadRows(token, 'chat_messages', {
+      'select': 'id,role,content,created_at',
+      'chat_session_id': 'eq.$sessionId',
+      'role': 'in.(user,assistant)',
+    });
+    rows.sort((left, right) {
+      final byTime = (left['created_at'] as String).compareTo(
+        right['created_at'] as String,
+      );
+      if (byTime != 0) return byTime;
+      return (right['role'] as String).compareTo(left['role'] as String);
+    });
+    return rows;
+  }
+
+  Future<Map<String, dynamic>> saveManualEntry(
+    String token,
+    String requestId,
+    Map<String, dynamic> action,
+  ) async {
+    final result = await chat(token, {
+      'operation': 'manual',
+      'idempotencyKey': requestId,
+      'manualAction': action,
+    });
+    final saved = result['action'];
+    if (saved is! Map<String, dynamic> ||
+        saved['savedTransactionId'] is! String) {
+      throw const AiRequestException('ACTION_PERSISTENCE_FAILED');
+    }
+    return saved;
   }
 
   Future<Map<String, dynamic>?> loadLocalDashboard(String token) async {

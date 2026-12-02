@@ -56,7 +56,12 @@ class _AuthGateState extends State<AuthGate> {
       });
       return;
     }
-    final token = await SupabaseWebClient.instance.restoredSession();
+    String? token;
+    try {
+      token = await SupabaseWebClient.instance.restoredSession();
+    } catch (_) {
+      // Show the sign-in form if browser storage could not be read.
+    }
     if (!mounted) return;
     setState(() {
       _token = token;
@@ -82,6 +87,8 @@ class _AuthGateState extends State<AuthGate> {
       if (mounted && storedToken != _token) {
         setState(() => _token = storedToken);
       }
+    } catch (_) {
+      // Keep the current account visible while storage is unavailable.
     } finally {
       _syncingSession = false;
     }
@@ -103,7 +110,7 @@ class _AuthGateState extends State<AuthGate> {
     }
     if (_token != null) {
       return DashboardPreviewPage(
-        key: ValueKey(_token),
+        key: ValueKey(SupabaseWebClient.instance.userIdFromToken(_token!)),
         accessToken: _token!,
         onSignOut: _signOut,
       );

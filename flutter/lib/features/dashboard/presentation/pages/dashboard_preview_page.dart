@@ -1,5 +1,7 @@
 // ignore_for_file: deprecated_member_use, use_null_aware_elements
 
+import 'dart:async';
+
 import 'package:finance_ai/app/constants/app_breakpoints.dart';
 import 'package:finance_ai/app/theme/app_theme.dart';
 import 'package:finance_ai/core/services/supabase_web_client.dart';
@@ -75,12 +77,14 @@ class CryptoItem {
     required this.asset,
     required this.amount,
     required this.operation,
+    this.destination,
     this.id,
     this.date,
   });
   final String asset;
   final double amount;
   final String operation;
+  final String? destination;
   final String? id;
   final DateTime? date;
 }
@@ -113,7 +117,9 @@ List<FinanceEntry> buildFinanceTimeline({
       };
       return FinanceEntry(
         id: item.id ?? 'crypto-${item.asset}-${item.operation}-${item.amount}',
-        description: '${financeCryptoLabel(item.asset)} · ${item.operation}',
+        description: item.destination == null
+            ? '${financeCryptoLabel(item.asset)} · ${item.operation}'
+            : '${item.asset} → ${item.destination} · ${item.operation}',
         category: 'Criptomoeda',
         amount: item.amount,
         kind: kind,
@@ -204,11 +210,17 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
   bool _sidebarCollapsed = false;
   FinancePage _page = FinancePage.dashboard;
   String _profileName = 'Minha conta';
-  String? _accountToken;
+  String get _accountToken => widget.accessToken;
+  int _ledgerRevision = 0;
+  int _openingMinor = 0;
+  String? _reserveGoalId;
+  int? _reserveTargetMinor;
+  int _cardClosingDay = 31;
   final List<FinanceEntry> _entries = [];
   final List<InvestmentItem> _investments = [];
   final List<CryptoItem> _cryptos = [];
   final ChatSessionState _chatSession = ChatSessionState();
+  bool _assistantVisited = false;
   bool _tourOpen = false;
 
   @override
@@ -220,14 +232,18 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
   Future<void> _restoreAccountState() async {
     final token = widget.accessToken;
     if (!mounted) return;
-    _accountToken = token;
-    await Future.wait([_restoreDashboard(token), _restoreProfile(token)]);
+    await Future.wait([
+      _restoreDashboard(token),
+      _restoreProfile(token),
+      _restoreReserveGoal(token),
+      _restoreCardClosingDay(token),
+    ]);
     await _maybeShowAppTour();
   }
 
   Future<void> _maybeShowAppTour() async {
     final token = _accountToken;
-    if (token == null || _tourOpen || !mounted) return;
+    if (_tourOpen || !mounted) return;
     if (await SupabaseWebClient.instance.hasCompletedAppTour(token)) return;
     await _showAppTour();
   }
@@ -246,9 +262,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       builder: (_) => const _AppTourDialog(),
     );
     final token = _accountToken;
-    if (token != null) {
-      await SupabaseWebClient.instance.markAppTourCompleted(token);
-    }
+    await SupabaseWebClient.instance.markAppTourCompleted(token);
     _tourOpen = false;
   }
 
@@ -320,16 +334,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       );
       return;
     }
-    final token =
-        _accountToken ?? await SupabaseWebClient.instance.restoredSession();
-    if (token == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Sua sessão expirou. Entre novamente.')),
-        );
-      }
-      return;
-    }
+    final token = _accountToken;
     try {
       await SupabaseWebClient.instance.saveProfileName(
         normalized,
@@ -355,16 +360,32 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
   }
 
   Future<void> _restoreDashboard(String token) async {
-    final cached = await SupabaseWebClient.instance.loadLocalDashboard(token);
-    if (cached != null && mounted) _applyLocalDashboard(cached);
+    final revision = _ledgerRevision;
+    Map<String, dynamic>? cached;
     try {
-      final rows = await SupabaseWebClient.instance.loadTimeline(token);
-      if (!mounted) return;
+      cached = await SupabaseWebClient.instance.loadLocalDashboard(token);
+      if (!mounted || revision != _ledgerRevision) return;
+      if (cached != null) _applyLocalDashboard(cached);
+    } catch (_) {
+      // A stale or damaged cache cannot prevent a fresh ledger read.
+    }
+    try {
+      final client = SupabaseWebClient.instance;
+      final openingMinor = await client.loadOpeningBalance(token);
+      final rows = await client.loadTimeline(token);
+      if (!mounted || revision != _ledgerRevision) return;
+      if (cached != null) {
+        final migrated = await _migrateManualDrafts(token);
+        rows.addAll(migrated);
+      }
+      if (!mounted || revision != _ledgerRevision) return;
       final entries = <FinanceEntry>[];
       final investments = <InvestmentItem>[];
       final cryptos = <CryptoItem>[];
+      final knownIds = <String>{};
       for (final row in rows) {
-        final amount = ((row['amount_minor'] as num?)?.toDouble() ?? 0) / 100;
+        if (!knownIds.add(row['id'] as String)) continue;
+        final amount = (num.tryParse('${row['amount_minor']}') ?? 0) / 100;
         final type = row['transaction_type'] as String? ?? '';
         final metadata = row['metadata'] is Map
             ? Map<String, dynamic>.from(row['metadata'] as Map)
@@ -383,9 +404,9 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
               amount: amount,
               kind: type == 'expense' ? EntryKind.expense : EntryKind.income,
               date: date,
-              isCard: '${metadata['account'] ?? ''}'.toLowerCase().contains(
-                'cart',
-              ),
+              isCard:
+                  row['payment_method'] == 'credit_card' ||
+                  '${metadata['account'] ?? ''}'.toLowerCase().contains('cart'),
               bank:
                   metadata['bank'] as String? ??
                   (type == 'income' ? metadata['account'] as String? : null),
@@ -401,15 +422,20 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
                 '${metadata['investment'] ?? description}',
               ),
               institution: '${metadata['bank'] ?? 'Carteira principal'}',
-              type: financeInvestmentType(
-                '${metadata['investment'] ?? description}',
-              ),
+              type:
+                  metadata['investmentType'] as String? ??
+                  financeInvestmentType(
+                    '${metadata['investment'] ?? description}',
+                  ),
               amount: amount,
-              yieldDescription: 'Sincronizado',
+              yieldDescription:
+                  metadata['yieldDescription'] as String? ?? 'Sincronizado',
             ),
           );
         }
-        if (type == 'crypto_buy' || type == 'crypto_sell') {
+        if (type == 'crypto_buy' ||
+            type == 'crypto_sell' ||
+            type == 'crypto_conversion') {
           final operation = metadata['intent'] == 'create_crypto_conversion'
               ? 'Conversão'
               : type == 'crypto_sell'
@@ -424,14 +450,27 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
               ),
               amount: amount,
               operation: operation,
+              destination: metadata['destinationInvestment'] as String?,
             ),
           );
         }
       }
+      entries.sort((a, b) => b.date.compareTo(a.date));
+      investments.sort(
+        (a, b) => (b.date?.millisecondsSinceEpoch ?? 0).compareTo(
+          a.date?.millisecondsSinceEpoch ?? 0,
+        ),
+      );
+      cryptos.sort(
+        (a, b) => (b.date?.millisecondsSinceEpoch ?? 0).compareTo(
+          a.date?.millisecondsSinceEpoch ?? 0,
+        ),
+      );
       // The authenticated API is authoritative even when it returns no rows.
       // Keeping a cache in that case can expose values fetched before an
       // account switch or before RLS was enabled.
       setState(() {
+        _openingMinor = openingMinor;
         _entries
           ..clear()
           ..addAll(entries);
@@ -455,6 +494,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
             .map((item) => Map<String, dynamic>.from(item))
             .toList();
     setState(() {
+      _openingMinor = (data['openingMinor'] as int?) ?? 0;
       _entries
         ..clear()
         ..addAll(
@@ -498,6 +538,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
               asset: '${item['asset']}',
               amount: (item['amount'] as num).toDouble(),
               operation: '${item['operation']}',
+              destination: item['destination'] as String?,
             ),
           ),
         );
@@ -506,8 +547,8 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
 
   Future<void> _persistLocalDashboard() async {
     final token = _accountToken;
-    if (token == null) return;
     await SupabaseWebClient.instance.saveLocalDashboard(token, {
+      'openingMinor': _openingMinor,
       'entries': _entries
           .map(
             (item) => {
@@ -543,13 +584,17 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
               'asset': item.asset,
               'amount': item.amount,
               'operation': item.operation,
+              if (item.destination != null) 'destination': item.destination,
             },
           )
           .toList(),
     });
   }
 
-  void _go(FinancePage page) => setState(() => _page = page);
+  void _go(FinancePage page) => setState(() {
+    _page = page;
+    if (page == FinancePage.assistant) _assistantVisited = true;
+  });
 
   Future<void> _showMobileMoreMenu() async {
     final selected = await showModalBottomSheet<FinancePage>(
@@ -591,18 +636,26 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
   }
 
   void _addEntry(FinanceEntry entry) {
+    if (!mounted || _entries.any((item) => item.id == entry.id)) return;
+    _ledgerRevision++;
     setState(() => _entries.insert(0, entry));
-    _persistLocalDashboard();
+    unawaited(_persistLocalDashboard().catchError((Object _) {}));
   }
 
   void _addInvestment(InvestmentItem item) {
+    if (!mounted || _investments.any((existing) => existing.id == item.id)) {
+      return;
+    }
+    _ledgerRevision++;
     setState(() => _investments.insert(0, item));
-    _persistLocalDashboard();
+    unawaited(_persistLocalDashboard().catchError((Object _) {}));
   }
 
   void _addCrypto(CryptoItem item) {
+    if (!mounted || _cryptos.any((existing) => existing.id == item.id)) return;
+    _ledgerRevision++;
     setState(() => _cryptos.insert(0, item));
-    _persistLocalDashboard();
+    unawaited(_persistLocalDashboard().catchError((Object _) {}));
   }
 
   List<FinanceEntry> get _timelineEntries => buildFinanceTimeline(
@@ -610,6 +663,143 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
     investments: _investments,
     cryptos: _cryptos,
   );
+
+  Map<String, dynamic> _entryAction(FinanceEntry entry, bool isCard) => {
+    'intent': entry.kind == EntryKind.expense
+        ? 'create_expense'
+        : 'create_income',
+    'description': entry.description,
+    'category': entry.category,
+    'amount': entry.amount,
+    'occurred_at': entry.date.toUtc().toIso8601String(),
+    if (isCard && entry.kind == EntryKind.expense) 'account': 'Cartão',
+    if (entry.bank != null) 'bank': entry.bank,
+  };
+
+  Map<String, dynamic> _investmentAction(InvestmentItem item) => {
+    'intent': 'create_investment',
+    'description': item.name,
+    'investment': item.name,
+    'investmentType': item.type,
+    'yieldDescription': item.yieldDescription,
+    'bank': item.institution,
+    'amount': item.amount,
+    'occurred_at': (item.date ?? DateTime.now()).toUtc().toIso8601String(),
+  };
+
+  Map<String, dynamic> _cryptoAction(CryptoItem item) => {
+    'intent': switch (item.operation) {
+      'Venda' => 'create_crypto_sale',
+      'Conversão' => 'create_crypto_conversion',
+      _ => 'create_crypto_purchase',
+    },
+    'description': item.destination == null
+        ? item.asset
+        : '${item.asset} → ${item.destination}',
+    'investment': financeCryptoLabel(item.asset),
+    if (item.destination != null)
+      'destinationInvestment': financeCryptoLabel(item.destination!),
+    'amount': item.amount,
+    'occurred_at': (item.date ?? DateTime.now()).toUtc().toIso8601String(),
+  };
+
+  Future<List<Map<String, dynamic>>> _migrateManualDrafts(String token) async {
+    final candidates = <(String, String, Map<String, dynamic>)>[];
+    final rows = <Map<String, dynamic>>[];
+    for (final entry in _entries) {
+      if (RegExp(r'^\d+$').hasMatch(entry.id)) {
+        candidates.add((entry.id, '1', _entryAction(entry, entry.isCard)));
+      }
+    }
+    for (final item in _investments) {
+      if (item.id case final String id
+          when id.startsWith('local-investment-')) {
+        candidates.add((id, '2', _investmentAction(item)));
+      }
+    }
+    for (final item in _cryptos) {
+      if (item.id case final String id when id.startsWith('local-crypto-')) {
+        if (item.operation == 'Conversão' && item.destination == null) {
+          // Old local conversions stored only the source. Keep the visible
+          // draft until it can be entered again with both assets.
+          rows.add(_localConversionRow(item, id));
+          continue;
+        }
+        candidates.add((id, '3', _cryptoAction(item)));
+      }
+    }
+    for (final (id, kind, action) in candidates) {
+      final micros = int.parse(
+        id.split('-').last,
+      ).toRadixString(16).padLeft(13, '0');
+      final key =
+          'd2fbaaa$kind-0000-4000-8${micros.substring(0, 1)}00-${micros.substring(1)}';
+      final saved = await SupabaseWebClient.instance.saveManualEntry(
+        token,
+        key,
+        action,
+      );
+      final intent = action['intent'] as String;
+      rows.add({
+        'id': saved['savedTransactionId'],
+        'description': action['description'],
+        'amount_minor': ((action['amount'] as double) * 100).round(),
+        'transaction_type': switch (intent) {
+          'create_expense' => 'expense',
+          'create_income' => 'income',
+          'create_investment' => 'investment',
+          'create_crypto_purchase' => 'crypto_buy',
+          'create_crypto_conversion' => 'crypto_conversion',
+          _ => 'crypto_sell',
+        },
+        'occurred_at': saved['occurred_at'],
+        'metadata': {...action, 'intent': intent},
+      });
+    }
+    return rows;
+  }
+
+  Map<String, dynamic> _localConversionRow(CryptoItem item, String id) => {
+    'id': id,
+    'description': item.asset,
+    'amount_minor': (item.amount * 100).round(),
+    'transaction_type': 'crypto_sell',
+    'occurred_at': item.date?.toIso8601String(),
+    'metadata': _cryptoAction(item),
+  };
+
+  Future<void> _saveManual(
+    Map<String, dynamic> action,
+    ValueChanged<Map<String, dynamic>> onSaved,
+    String message, {
+    String? key,
+  }) async {
+    final id = key ?? SupabaseWebClient.newRequestId();
+    try {
+      final saved = await SupabaseWebClient.instance.saveManualEntry(
+        _accountToken,
+        id,
+        action,
+      );
+      if (!mounted) return;
+      onSaved(saved);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('Não foi possível confirmar o salvamento.'),
+          action: SnackBarAction(
+            label: 'Tentar de novo',
+            onPressed: () =>
+                unawaited(_saveManual(action, onSaved, message, key: id)),
+          ),
+        ),
+      );
+    }
+  }
 
   Future<void> _showEntryForm({
     EntryKind kind = EntryKind.expense,
@@ -622,26 +812,23 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       builder: (_) => _EntryForm(initialKind: kind),
     );
     if (entry == null || !mounted) return;
-    _addEntry(
-      FinanceEntry(
-        id: entry.id,
-        description: entry.description,
-        category: entry.category,
-        amount: entry.amount,
-        kind: entry.kind,
-        date: entry.date,
-        isCard: isCard,
-        bank: entry.bank,
-      ),
-    );
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          kind == EntryKind.expense
-              ? 'Despesa adicionada'
-              : 'Receita adicionada',
+    await _saveManual(
+      _entryAction(entry, isCard),
+      (saved) => _addEntry(
+        FinanceEntry(
+          id: saved['savedTransactionId'] as String,
+          description: entry.description,
+          category: entry.category,
+          amount: entry.amount,
+          kind: entry.kind,
+          date: entry.date,
+          isCard: isCard && entry.kind == EntryKind.expense,
+          bank: entry.bank,
         ),
       ),
+      entry.kind == EntryKind.expense
+          ? 'Despesa adicionada'
+          : 'Receita adicionada',
     );
   }
 
@@ -653,10 +840,21 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       builder: (_) => const _InvestmentForm(),
     );
     if (item == null || !mounted) return;
-    _addInvestment(item);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Investimento adicionado')));
+    await _saveManual(
+      _investmentAction(item),
+      (saved) => _addInvestment(
+        InvestmentItem(
+          id: saved['savedTransactionId'] as String,
+          date: item.date,
+          name: item.name,
+          institution: item.institution,
+          type: item.type,
+          amount: item.amount,
+          yieldDescription: item.yieldDescription,
+        ),
+      ),
+      'Investimento adicionado',
+    );
   }
 
   Future<void> _showCryptoForm() async {
@@ -667,15 +865,93 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       builder: (_) => const _CryptoForm(),
     );
     if (item == null || !mounted) return;
-    _addCrypto(item);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Operação de cripto adicionada')),
+    await _saveManual(
+      _cryptoAction(item),
+      (saved) => _addCrypto(
+        CryptoItem(
+          id: saved['savedTransactionId'] as String,
+          date: item.date,
+          asset: item.asset,
+          amount: item.amount,
+          operation: item.operation,
+          destination: item.destination,
+        ),
+      ),
+      'Operação de cripto adicionada',
     );
   }
 
-  String _idempotencyKey() {
-    final raw = DateTime.now().microsecondsSinceEpoch.toRadixString(16);
-    return '00000000-0000-4000-8000-${raw.substring(raw.length - 12).padLeft(12, '0')}';
+  Future<void> _restoreReserveGoal(String token) async {
+    try {
+      final goal = await SupabaseWebClient.instance.loadReserveGoal(token);
+      if (!mounted) return;
+      setState(() {
+        _reserveGoalId = goal?['id'] as String?;
+        _reserveTargetMinor = (goal?['target_amount_minor'] as num?)?.toInt();
+      });
+    } catch (_) {
+      // Only the goal is unavailable.
+    }
+  }
+
+  Future<void> _restoreCardClosingDay(String token) async {
+    try {
+      final day = await SupabaseWebClient.instance.loadCardClosingDay(token);
+      if (mounted) setState(() => _cardClosingDay = day);
+    } catch (_) {
+      // Use the final day of the month until the saved setting can be read.
+    }
+  }
+
+  Future<void> _editCardClosingDay() async {
+    final day = await showDialog<int>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('Dia de fechamento do cartão'),
+        children: List.generate(
+          31,
+          (index) => SimpleDialogOption(
+            onPressed: () => Navigator.pop(dialogContext, index + 1),
+            child: Text(index == 30 ? 'Último dia do mês' : 'Dia ${index + 1}'),
+          ),
+        ),
+      ),
+    );
+    if (day == null || !mounted) return;
+    try {
+      await SupabaseWebClient.instance.saveCardClosingDay(_accountToken, day);
+      if (mounted) setState(() => _cardClosingDay = day);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Não foi possível salvar o dia de fechamento.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _editReserveGoal() async {
+    final target = await showDialog<int>(
+      context: context,
+      builder: (_) => _ReserveGoalDialog(initialMinor: _reserveTargetMinor),
+    );
+    if (target == null || !mounted) return;
+    try {
+      await SupabaseWebClient.instance.saveReserveGoal(
+        _accountToken,
+        target,
+        id: _reserveGoalId,
+      );
+      if (!mounted) return;
+      setState(() => _reserveTargetMinor = target);
+      await _restoreReserveGoal(_accountToken);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Não foi possível salvar a meta.')),
+      );
+    }
   }
 
   Future<void> _confirmAccountReset() async {
@@ -715,10 +991,15 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
         }
         return;
       }
-      await SupabaseWebClient.instance.resetAccount(token, _idempotencyKey());
+      await SupabaseWebClient.instance.resetAccount(
+        token,
+        SupabaseWebClient.newRequestId(),
+      );
       await SupabaseWebClient.instance.clearLocalDashboard(token);
       if (!mounted) return;
+      _ledgerRevision++;
       setState(() {
+        _openingMinor = 0;
         _entries.clear();
         _investments.clear();
         _cryptos.clear();
@@ -727,9 +1008,6 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
         const SnackBar(content: Text('Os valores da conta foram zerados.')),
       );
     } on AiRequestException catch (error) {
-      if (error.code == 'UNAUTHORIZED') {
-        await SupabaseWebClient.instance.signOut();
-      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -789,6 +1067,8 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       FinancePage.dashboard => _DashboardContent(
         entries: _timelineEntries,
         investments: _investments,
+        openingMinor: _openingMinor,
+        crypto: _cryptos,
         profileName: _profileName,
         hideValues: _hideValues,
         onNavigate: _go,
@@ -812,10 +1092,14 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
       ),
       FinancePage.goals => _GoalsPage(
         items: _investments,
+        targetMinor: _reserveTargetMinor,
+        onEdit: _editReserveGoal,
         hideValues: _hideValues,
       ),
       FinancePage.cards => _CardsPage(
         entries: _entries,
+        closingDay: _cardClosingDay,
+        onEditClosingDay: _editCardClosingDay,
         hideValues: _hideValues,
         onAdd: _showEntryForm,
       ),
@@ -823,13 +1107,7 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
         entries: _entries,
         hideValues: _hideValues,
       ),
-      FinancePage.assistant => ChatPage(
-        session: _chatSession,
-        onTransactionCreated: _addEntry,
-        onInvestmentCreated: _addInvestment,
-        onCryptoCreated: _addCrypto,
-        onAccountReset: _confirmAccountReset,
-      ),
+      FinancePage.assistant => const SizedBox.shrink(),
       FinancePage.settings => _SettingsPage(
         hideValues: _hideValues,
         sidebarCollapsed: _sidebarCollapsed,
@@ -897,7 +1175,25 @@ class _DashboardPreviewPageState extends State<DashboardPreviewPage> {
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 1440),
-                    child: content,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (_page != FinancePage.assistant) content,
+                        if (_assistantVisited)
+                          Offstage(
+                            key: const ValueKey('assistant'),
+                            offstage: _page != FinancePage.assistant,
+                            child: ChatPage(
+                              session: _chatSession,
+                              accessToken: _accountToken,
+                              onTransactionCreated: _addEntry,
+                              onInvestmentCreated: _addInvestment,
+                              onCryptoCreated: _addCrypto,
+                              onAccountReset: _confirmAccountReset,
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -1233,6 +1529,8 @@ class _DashboardContent extends StatelessWidget {
   const _DashboardContent({
     required this.entries,
     required this.investments,
+    required this.openingMinor,
+    required this.crypto,
     required this.profileName,
     required this.hideValues,
     required this.onNavigate,
@@ -1241,6 +1539,8 @@ class _DashboardContent extends StatelessWidget {
   });
   final List<FinanceEntry> entries;
   final List<InvestmentItem> investments;
+  final int openingMinor;
+  final List<CryptoItem> crypto;
   final String profileName;
   final bool hideValues;
   final ValueChanged<FinancePage> onNavigate;
@@ -1248,21 +1548,34 @@ class _DashboardContent extends StatelessWidget {
   final Future<void> Function() onAddInvestment;
   @override
   Widget build(BuildContext context) {
-    final income = entries
-        .where((item) => item.kind == EntryKind.income)
-        .fold(0.0, (sum, item) => sum + item.amount);
-    final expense = entries
-        .where((item) => item.kind == EntryKind.expense)
-        .fold(0.0, (sum, item) => sum + item.amount);
-    final investmentsTotal = investments.fold(
-      0.0,
-      (sum, item) => sum + item.amount,
+    final (income, expense) = _incomeAndExpenses(entries);
+    final now = DateTime.now();
+    final (monthlyIncome, monthlyExpense) = _incomeAndExpenses(
+      entries.where((item) => _sameFinanceMonth(item.date, now)),
     );
+    final investmentMinor = investments.fold(
+      0,
+      (sum, item) => sum + (item.amount * 100).round(),
+    );
+    final cryptoCash = crypto.fold(0, (sum, item) {
+      final minor = (item.amount * 100).round();
+      return sum +
+          (item.operation == 'Compra'
+              ? -minor
+              : item.operation == 'Venda'
+              ? minor
+              : 0);
+    });
+    final cash = openingMinor + income - expense - investmentMinor + cryptoCash;
+    final cryptoWorth = _cryptoLedger(
+      crypto,
+    ).values.fold(0, (sum, minor) => sum + (minor > 0 ? minor : 0));
     if (MediaQuery.sizeOf(context).width < AppBreakpoints.medium) {
       return _MobileDashboard(
         entries: entries,
-        income: income,
-        expense: expense,
+        income: monthlyIncome / 100,
+        expense: monthlyExpense / 100,
+        balance: cash / 100,
         profileName: profileName,
         hideValues: hideValues,
         onNavigate: onNavigate,
@@ -1278,7 +1591,7 @@ class _DashboardContent extends StatelessWidget {
         ),
         const SizedBox(height: 24),
         _HeroCard(
-          value: income - expense + investmentsTotal,
+          value: (cash + investmentMinor + cryptoWorth) / 100,
           hideValues: hideValues,
         ),
         const SizedBox(height: 18),
@@ -1296,15 +1609,15 @@ class _DashboardContent extends StatelessWidget {
                 _MetricCard(
                   label: 'Saldo disponível',
                   icon: Icons.account_balance_wallet_outlined,
-                  value: income - expense,
+                  value: cash / 100,
                   color: AppColors.brand,
                   hideValues: hideValues,
                 ),
                 _MetricCard(
                   label: 'Resultado do mês',
                   icon: Icons.trending_up_rounded,
-                  value: income - expense,
-                  color: income >= expense
+                  value: (monthlyIncome - monthlyExpense) / 100,
+                  color: monthlyIncome >= monthlyExpense
                       ? AppColors.positive
                       : AppColors.negative,
                   hideValues: hideValues,
@@ -1312,7 +1625,7 @@ class _DashboardContent extends StatelessWidget {
                 _MetricCard(
                   label: 'Investido',
                   icon: Icons.pie_chart_outline_rounded,
-                  value: investmentsTotal,
+                  value: investmentMinor / 100,
                   color: const Color(0xFF60A5FA),
                   hideValues: hideValues,
                 ),
@@ -1333,14 +1646,17 @@ class _DashboardContent extends StatelessWidget {
                     children: [
                       Expanded(
                         flex: 3,
-                        child: _CashflowChart(income: income, expense: expense),
+                        child: _CashflowChart(
+                          income: monthlyIncome / 100,
+                          expense: monthlyExpense / 100,
+                        ),
                       ),
                       const SizedBox(width: 24),
                       Expanded(
                         flex: 2,
                         child: _AllocationSummary(
-                          investments: investmentsTotal,
-                          available: income - expense,
+                          investments: investmentMinor / 100,
+                          available: cash / 100,
                           hideValues: hideValues,
                         ),
                       ),
@@ -1348,11 +1664,14 @@ class _DashboardContent extends StatelessWidget {
                   )
                 : Column(
                     children: [
-                      _CashflowChart(income: income, expense: expense),
+                      _CashflowChart(
+                        income: monthlyIncome / 100,
+                        expense: monthlyExpense / 100,
+                      ),
                       const SizedBox(height: 24),
                       _AllocationSummary(
-                        investments: investmentsTotal,
-                        available: income - expense,
+                        investments: investmentMinor / 100,
+                        available: cash / 100,
                         hideValues: hideValues,
                       ),
                     ],
@@ -1423,6 +1742,7 @@ class _MobileDashboard extends StatelessWidget {
     required this.entries,
     required this.income,
     required this.expense,
+    required this.balance,
     required this.profileName,
     required this.hideValues,
     required this.onNavigate,
@@ -1432,6 +1752,7 @@ class _MobileDashboard extends StatelessWidget {
   final List<FinanceEntry> entries;
   final double income;
   final double expense;
+  final double balance;
   final String profileName;
   final bool hideValues;
   final ValueChanged<FinancePage> onNavigate;
@@ -1459,7 +1780,7 @@ class _MobileDashboard extends StatelessWidget {
         ),
         const SizedBox(height: 18),
         _MobileBalanceCard(
-          balance: income - expense,
+          balance: balance,
           income: income,
           expense: expense,
           hideValues: hideValues,
@@ -1966,11 +2287,8 @@ class _CryptoPage extends StatelessWidget {
   final Future<void> Function() onAdd;
   @override
   Widget build(BuildContext context) {
-    final total = items.fold(
-      0.0,
-      (sum, item) =>
-          sum + (item.operation == 'Venda' ? -item.amount : item.amount),
-    );
+    final total =
+        _cryptoLedger(items).values.fold(0, (sum, value) => sum + value) / 100;
     return ListView(
       padding: _pagePadding(context),
       children: [
@@ -2030,34 +2348,193 @@ class _CryptoPage extends StatelessWidget {
   }
 }
 
+Map<String, int> _cryptoLedger(Iterable<CryptoItem> items) {
+  final totals = <String, int>{};
+  void add(String asset, int amount) {
+    final symbol = financeCryptoLabel(asset).toUpperCase();
+    totals.update(
+      symbol,
+      (current) => current + amount,
+      ifAbsent: () => amount,
+    );
+  }
+
+  for (final item in items) {
+    final amount = (item.amount * 100).round();
+    switch (item.operation) {
+      case 'Venda':
+        add(item.asset, -amount);
+      case 'Conversão':
+        if (item.destination case final String destination) {
+          add(item.asset, -amount);
+          add(destination, amount);
+        }
+      default:
+        add(item.asset, amount);
+    }
+  }
+  return totals;
+}
+
+DateTime _financeDay(DateTime value) =>
+    value.toUtc().subtract(const Duration(hours: 3));
+
+(DateTime, DateTime) financeInvoicePeriod(DateTime now, int closingDay) {
+  final local = _financeDay(now);
+  DateTime dayFor(int month) {
+    final lastDay = DateTime.utc(local.year, month + 1, 0).day;
+    final day = closingDay.clamp(1, lastDay);
+    return DateTime.utc(local.year, month, day);
+  }
+
+  final month = local.day > dayFor(local.month).day
+      ? local.month + 1
+      : local.month;
+  const day = Duration(days: 1);
+  return (dayFor(month - 1).add(day), dayFor(month).add(day));
+}
+
+(int, int) _incomeAndExpenses(Iterable<FinanceEntry> entries) {
+  var income = 0;
+  var expenses = 0;
+  for (final entry in entries) {
+    final minor = (entry.amount * 100).round();
+    if (entry.kind == EntryKind.income) income += minor;
+    if (entry.kind == EntryKind.expense) expenses += minor;
+  }
+  return (income, expenses);
+}
+
+bool _sameFinanceMonth(DateTime left, DateTime right) {
+  final first = _financeDay(left);
+  final second = _financeDay(right);
+  return first.year == second.year && first.month == second.month;
+}
+
+double? _manualAmount(String input) {
+  final text = input.trim();
+  if (!RegExp(
+    r'^(?:\d+(?:[,.]\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?)$',
+  ).hasMatch(text)) {
+    return null;
+  }
+  final normalized = RegExp(r'\.\d{3}(?:[.,]|$)').hasMatch(text)
+      ? text.replaceAll('.', '').replaceAll(',', '.')
+      : text.replaceAll(',', '.');
+  final amount = double.tryParse(normalized);
+  return amount == null ||
+          !amount.isFinite ||
+          amount < 0.01 ||
+          amount > 90071992547409
+      ? null
+      : amount;
+}
+
+class _ReserveGoalDialog extends StatefulWidget {
+  const _ReserveGoalDialog({required this.initialMinor});
+  final int? initialMinor;
+  @override
+  State<_ReserveGoalDialog> createState() => _ReserveGoalDialogState();
+}
+
+class _ReserveGoalDialogState extends State<_ReserveGoalDialog> {
+  late final TextEditingController _controller;
+  bool _invalid = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final minor = widget.initialMinor;
+    _controller = TextEditingController(
+      text: minor == null
+          ? ''
+          : (minor / 100).toStringAsFixed(2).replaceAll('.', ','),
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final value = _manualAmount(_controller.text);
+    if (value == null) {
+      setState(() => _invalid = true);
+      return;
+    }
+    Navigator.pop(context, (value * 100).round());
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Meta de reserva e renda fixa'),
+    content: TextField(
+      controller: _controller,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: InputDecoration(
+        labelText: 'Valor da meta',
+        errorText: _invalid ? 'Informe um valor em reais' : null,
+      ),
+      onSubmitted: (_) => _save(),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancelar'),
+      ),
+      FilledButton(onPressed: _save, child: const Text('Salvar')),
+    ],
+  );
+}
+
 class _GoalsPage extends StatelessWidget {
-  const _GoalsPage({required this.items, required this.hideValues});
+  const _GoalsPage({
+    required this.items,
+    required this.hideValues,
+    required this.targetMinor,
+    required this.onEdit,
+  });
   final List<InvestmentItem> items;
+  final int? targetMinor;
+  final VoidCallback onEdit;
   final bool hideValues;
   @override
   Widget build(BuildContext context) {
     final fixed = items
         .where(
-          (item) => const ['CDB', 'LCI', 'LCA', 'Tesouro'].contains(item.type),
+          (item) => const [
+            'CDB',
+            'LCI',
+            'LCA',
+            'Tesouro',
+            'Renda fixa',
+          ].contains(item.type),
         )
         .toList();
     final total = fixed.fold(0.0, (sum, item) => sum + item.amount);
+    final target = targetMinor;
+    final progress = target == null
+        ? null
+        : (total * 100 / target).clamp(0.0, 1.0);
     return ListView(
       padding: _pagePadding(context),
       children: [
         _PageHeader(
           title: 'Metas',
-          subtitle: 'Acompanhe somente sua reserva e renda fixa.',
+          subtitle: 'Acompanhe sua reserva e renda fixa.',
+          action: OutlinedButton(
+            onPressed: onEdit,
+            child: Text(target == null ? 'Definir meta' : 'Editar meta'),
+          ),
         ),
         const SizedBox(height: 22),
         _Panel(
           title: 'Progresso da renda fixa',
-          child: fixed.isEmpty
-              ? const _HelpfulEmpty(
-                  icon: Icons.flag_outlined,
-                  title: 'Nenhuma meta de renda fixa ainda',
-                  text:
-                      'CDB, LCI, LCA e Tesouro aparecem aqui. Ações e criptomoedas ficam fora desta visão.',
+          child: progress == null
+              ? const Text(
+                  'Defina um valor para acompanhar o progresso da sua reserva.',
                 )
               : Center(
                   child: SizedBox(
@@ -2067,7 +2544,7 @@ class _GoalsPage extends StatelessWidget {
                       alignment: Alignment.center,
                       children: [
                         CircularProgressIndicator(
-                          value: 0.72,
+                          value: progress,
                           strokeWidth: 18,
                           backgroundColor: const Color(0xFF342E3D),
                           color: AppColors.brand,
@@ -2075,7 +2552,11 @@ class _GoalsPage extends StatelessWidget {
                         Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Text('Renda fixa'),
+                            Text(
+                              hideValues
+                                  ? 'Renda fixa'
+                                  : '${(progress * 100).round()}% da meta',
+                            ),
                             _FinancialValue(
                               value: total,
                               hidden: hideValues,
@@ -2119,16 +2600,27 @@ class _GoalsPage extends StatelessWidget {
 class _CardsPage extends StatelessWidget {
   const _CardsPage({
     required this.entries,
+    required this.closingDay,
+    required this.onEditClosingDay,
     required this.hideValues,
     required this.onAdd,
   });
   final List<FinanceEntry> entries;
+  final int closingDay;
+  final VoidCallback onEditClosingDay;
   final bool hideValues;
   final Future<void> Function({EntryKind kind, bool isCard}) onAdd;
   @override
   Widget build(BuildContext context) {
+    final (start, end) = financeInvoicePeriod(DateTime.now(), closingDay);
     final cardEntries = entries
-        .where((item) => item.kind == EntryKind.expense && item.isCard)
+        .where(
+          (item) =>
+              item.kind == EntryKind.expense &&
+              item.isCard &&
+              !_financeDay(item.date).isBefore(start) &&
+              _financeDay(item.date).isBefore(end),
+        )
         .toList();
     final invoice = cardEntries.fold(0.0, (sum, item) => sum + item.amount);
     const limit = 5000.0;
@@ -2154,6 +2646,12 @@ class _CardsPage extends StatelessWidget {
                 value: invoice,
                 hidden: hideValues,
                 style: Theme.of(context).textTheme.displaySmall,
+              ),
+              TextButton(
+                onPressed: onEditClosingDay,
+                child: Text(
+                  'Fechamento: ${closingDay == 31 ? 'último dia do mês' : 'dia $closingDay'}',
+                ),
               ),
               const SizedBox(height: 12),
               LinearProgressIndicator(value: (invoice / limit).clamp(0.0, 1.0)),
@@ -2200,12 +2698,11 @@ class _ReportsPage extends StatelessWidget {
   final bool hideValues;
   @override
   Widget build(BuildContext context) {
-    final income = entries
-        .where((item) => item.kind == EntryKind.income)
-        .fold(0.0, (sum, item) => sum + item.amount);
-    final expense = entries
-        .where((item) => item.kind == EntryKind.expense)
-        .fold(0.0, (sum, item) => sum + item.amount);
+    final now = DateTime.now();
+    final monthEntries = entries
+        .where((item) => _sameFinanceMonth(item.date, now))
+        .toList();
+    final (income, expense) = _incomeAndExpenses(monthEntries);
     return ListView(
       padding: _pagePadding(context),
       children: [
@@ -2216,7 +2713,7 @@ class _ReportsPage extends StatelessWidget {
         const SizedBox(height: 22),
         _Panel(
           title: 'Fluxo mensal',
-          child: entries.isEmpty
+          child: monthEntries.isEmpty
               ? const _HelpfulEmpty(
                   icon: Icons.insights_outlined,
                   title: 'Ainda não há dados suficientes',
@@ -2227,20 +2724,20 @@ class _ReportsPage extends StatelessWidget {
                   children: [
                     _ReportRow(
                       label: 'Receitas',
-                      value: income,
+                      value: income / 100,
                       hideValues: hideValues,
                       color: AppColors.positive,
                     ),
                     _ReportRow(
                       label: 'Despesas',
-                      value: expense,
+                      value: expense / 100,
                       hideValues: hideValues,
                       color: AppColors.negative,
                     ),
                     const Divider(),
                     _ReportRow(
                       label: 'Resultado',
-                      value: income - expense,
+                      value: (income - expense) / 100,
                       hideValues: hideValues,
                       color: AppColors.brand,
                     ),
@@ -3367,7 +3864,7 @@ class _EntryFormState extends State<_EntryForm> {
   }
 
   void save() {
-    final value = double.tryParse(amount.text.replaceAll(',', '.'));
+    final value = _manualAmount(amount.text);
     if (value == null || value <= 0 || description.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Informe valor e descrição válidos.')),
@@ -3463,7 +3960,7 @@ class _InvestmentFormState extends State<_InvestmentForm> {
   }
 
   void save() {
-    final value = double.tryParse(amount.text.replaceAll(',', '.'));
+    final value = _manualAmount(amount.text);
     if (value == null || value <= 0 || name.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Informe nome e valor válidos.')),
@@ -3540,18 +4037,25 @@ class _CryptoForm extends StatefulWidget {
 
 class _CryptoFormState extends State<_CryptoForm> {
   final asset = TextEditingController(text: 'Bitcoin');
+  final destination = TextEditingController();
   final amount = TextEditingController();
   String operation = 'Compra';
   @override
   void dispose() {
     asset.dispose();
+    destination.dispose();
     amount.dispose();
     super.dispose();
   }
 
   void save() {
-    final value = double.tryParse(amount.text.replaceAll(',', '.'));
-    if (value == null || value <= 0 || asset.text.trim().isEmpty) {
+    final value = _manualAmount(amount.text);
+    if (value == null ||
+        asset.text.trim().isEmpty ||
+        (operation == 'Conversão' &&
+            (destination.text.trim().isEmpty ||
+                financeCryptoLabel(asset.text) ==
+                    financeCryptoLabel(destination.text)))) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Informe ativo e valor válidos.')),
       );
@@ -3565,6 +4069,7 @@ class _CryptoFormState extends State<_CryptoForm> {
         asset: asset.text.trim(),
         amount: value,
         operation: operation,
+        destination: operation == 'Conversão' ? destination.text.trim() : null,
       ),
     );
   }
@@ -3593,6 +4098,13 @@ class _CryptoFormState extends State<_CryptoForm> {
             hintText: 'Ex.: Bitcoin ou Ethereum',
           ),
         ),
+        if (operation == 'Conversão') ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: destination,
+            decoration: const InputDecoration(labelText: 'Ativo de destino'),
+          ),
+        ],
         const SizedBox(height: 12),
         TextField(
           controller: amount,
@@ -3652,8 +4164,11 @@ EdgeInsets _pagePadding(BuildContext context) =>
     ? const EdgeInsets.fromLTRB(16, 14, 16, 24)
     : const EdgeInsets.all(28);
 
-String _date(DateTime value) =>
-    '${value.day.toString().padLeft(2, '0')}/${value.month.toString().padLeft(2, '0')}';
+String _date(DateTime value) {
+  final local = _financeDay(value);
+  return '${local.day.toString().padLeft(2, '0')}/${local.month.toString().padLeft(2, '0')}';
+}
+
 String _pageTitle(FinancePage page) => switch (page) {
   FinancePage.dashboard => 'Finance AI',
   FinancePage.transactions => 'Movimentações',
