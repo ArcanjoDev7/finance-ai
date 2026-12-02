@@ -7,12 +7,14 @@ class ChatPage extends StatefulWidget {
   const ChatPage({
     super.key,
     required this.session,
+    required this.accessToken,
     required this.onTransactionCreated,
     required this.onInvestmentCreated,
     required this.onCryptoCreated,
     required this.onAccountReset,
   });
   final ChatSessionState session;
+  final String accessToken;
   final ValueChanged<FinanceEntry> onTransactionCreated;
   final ValueChanged<InvestmentItem> onInvestmentCreated;
   final ValueChanged<CryptoItem> onCryptoCreated;
@@ -24,6 +26,10 @@ class ChatPage extends StatefulWidget {
 class ChatSessionState {
   final List<ChatMessage> messages = [];
   String? sessionId;
+  bool historyLoaded = false;
+  bool sending = false;
+  String? pendingMessage;
+  String? pendingId;
 }
 
 class ChatMessage {
@@ -313,8 +319,8 @@ class _ChatPageState extends State<ChatPage> {
   final _input = TextEditingController();
   final _inputFocus = FocusNode();
   final _messagesController = ScrollController();
-  String? _token;
-  bool _sending = false;
+  late Future<void> _history;
+  bool get _sending => widget.session.sending;
 
   List<ChatMessage> get _messages => widget.session.messages;
 
@@ -322,9 +328,7 @@ class _ChatPageState extends State<ChatPage> {
   void initState() {
     super.initState();
     _input.addListener(_onInputChanged);
-    SupabaseWebClient.instance.restoredSession().then((value) {
-      if (mounted && value != null) setState(() => _token = value);
-    });
+    _history = _restoreHistory();
     if (_messages.isNotEmpty) _scrollToLatestMessage();
   }
 
@@ -369,312 +373,122 @@ class _ChatPageState extends State<ChatPage> {
     });
   }
 
-  Future<void> _authenticate() async {
-    final email = TextEditingController();
-    final password = TextEditingController();
-    var create = false;
-    final result = await showDialog<AuthResult>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text(create ? 'Criar conta' : 'Entrar no Finance AI'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                create
-                    ? 'Crie sua conta para salvar os dados no Finance AI.'
-                    : 'Entre para sincronizar seus dados com segurança.',
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: email,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(labelText: 'E-mail'),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: password,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Senha',
-                  helperText: 'Mínimo de 6 caracteres',
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => setDialogState(() => create = !create),
-              child: Text(create ? 'Já tenho conta' : 'Criar conta'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancelar'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                if (password.text.length < 6) {
-                  ScaffoldMessenger.of(dialogContext).showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        'A senha precisa ter pelo menos 6 caracteres.',
-                      ),
-                    ),
-                  );
-                  return;
-                }
-                try {
-                  final value = create
-                      ? await SupabaseWebClient.instance.signUp(
-                          email.text.trim(),
-                          password.text,
-                        )
-                      : await SupabaseWebClient.instance.signIn(
-                          email.text.trim(),
-                          password.text,
-                        );
-                  if (dialogContext.mounted) {
-                    Navigator.pop(dialogContext, value);
-                  }
-                } catch (_) {
-                  if (dialogContext.mounted) {
-                    ScaffoldMessenger.of(dialogContext).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          create
-                              ? 'Não foi possível criar a conta. Tente outro e-mail.'
-                              : 'Não foi possível entrar. Confira e-mail e senha.',
-                        ),
-                      ),
-                    );
-                  }
-                }
-              },
-              child: Text(create ? 'Criar conta' : 'Entrar'),
-            ),
-          ],
-        ),
-      ),
-    );
-    email.dispose();
-    password.dispose();
-    if (!mounted || result == null) return;
-    if (result.accessToken != null) {
-      setState(() => _token = result.accessToken);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Conta conectada. Seus dados serão sincronizados.'),
-        ),
-      );
+  Future<void> _restoreHistory() async {
+    final session = widget.session;
+    if (session.historyLoaded) return;
+    final client = SupabaseWebClient.instance;
+    final token = widget.accessToken;
+    try {
+      final pending = await client.loadPendingChat(token);
+      if (!mounted) return;
+      session.pendingMessage ??= pending?['message'];
+      session.pendingId ??= pending?['id'];
+    } catch (_) {
+      // The request can still be sent using the current in-memory state.
     }
-    if (result.requiresEmailConfirmation) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Conta criada. Confirme o e-mail e entre para sincronizar os dados.',
-          ),
-        ),
-      );
+    try {
+      final id = session.sessionId ?? await client.loadMostRecentChatId(token);
+      final rows = id == null
+          ? const <Map<String, dynamic>>[]
+          : await client.loadChatMessages(token, id);
+      if (!mounted) return;
+      setState(() {
+        session.historyLoaded = true;
+        session.sessionId = id;
+        session.messages.clear();
+        for (final row in rows) {
+          final content = row['content'];
+          if (content is! Map<String, dynamic>) continue;
+          if (row['role'] == 'user') {
+            final text = content['text'];
+            if (text is String) {
+              session.messages.add(ChatMessage(text, user: true));
+            }
+          } else {
+            session.messages.add(
+              ChatMessage(_response(content), action: content),
+            );
+          }
+        }
+      });
+      _scrollToLatestMessage();
+    } catch (_) {
+      // Keep any messages already visible if the history cannot be loaded.
     }
   }
 
   Future<void> _send([String? suggestion]) async {
     final text = (suggestion ?? _input.text).trim();
-    if (text.isEmpty || _sending) return;
-    setState(() {
-      _messages.add(ChatMessage(text, user: true));
-      _input.clear();
-      _sending = true;
-    });
-    _scrollToLatestMessage();
+    if (text.isEmpty || _sending || text.length > 2000) return;
+    final session = widget.session;
+    setState(() => session.sending = true);
     try {
-      final Map<String, dynamic> action;
-      if (_token == null) {
-        action = _parse(text);
-      } else {
-        final response = await SupabaseWebClient.instance.chat(_token!, {
-          'message': text,
-          'idempotencyKey': _key(),
-          if (widget.session.sessionId != null)
-            'sessionId': widget.session.sessionId,
-        });
-        final returnedSessionId = response['sessionId'];
-        if (returnedSessionId is String) {
-          widget.session.sessionId = returnedSessionId;
+      await _history;
+      if (!mounted) return;
+      final retry = session.pendingMessage == text && session.pendingId != null;
+      final requestId = retry
+          ? session.pendingId!
+          : SupabaseWebClient.newRequestId();
+      session.pendingMessage = text;
+      session.pendingId = requestId;
+      setState(() {
+        if (!retry ||
+            !_messages.any((message) => message.user && message.text == text)) {
+          _messages.add(ChatMessage(text, user: true));
         }
-        action = Map<String, dynamic>.from(
-          response['action'] as Map? ?? const {},
-        );
+        _input.clear();
+      });
+      _scrollToLatestMessage();
+      final client = SupabaseWebClient.instance;
+      final token = widget.accessToken;
+      try {
+        await client.savePendingChat(token, text, requestId);
+      } catch (_) {
+        // Reuse the in-memory key if browser storage is unavailable.
       }
-      _apply(action);
-      if (mounted) {
-        setState(
-          () => _messages.add(ChatMessage(_response(action), action: action)),
-        );
-        _scrollToLatestMessage();
+      final response = await client.chat(token, {
+        'message': text,
+        'idempotencyKey': requestId,
+        if (session.sessionId != null) 'sessionId': session.sessionId,
+      });
+      final returnedSessionId = response['sessionId'];
+      if (returnedSessionId is String) session.sessionId = returnedSessionId;
+      final action = Map<String, dynamic>.from(response['action'] as Map);
+      if (mounted) _apply(action);
+      session.messages.add(ChatMessage(_response(action), action: action));
+      session.pendingMessage = null;
+      session.pendingId = null;
+      try {
+        await client.clearPendingChat(token, requestId);
+      } catch (_) {
+        // The server will replay the saved response if this key is retried.
       }
     } on AiRequestException catch (error) {
-      if (error.code == 'UNAUTHORIZED') {
-        await SupabaseWebClient.instance.signOut();
-        if (mounted) {
-          setState(() {
-            _token = null;
-            _messages.add(
-              const ChatMessage(
-                'Sua sessão expirou. Entre novamente para continuar salvando e consultando os dados da sua conta.',
-              ),
-            );
-          });
-          _scrollToLatestMessage();
-        }
-        return;
-      }
-      if (mounted) {
-        setState(
-          () => _messages.add(ChatMessage(_aiErrorMessageWithProvider(error))),
-        );
-        _scrollToLatestMessage();
-      }
+      if (!mounted) return;
+      _input.text = text;
+      _messages.add(
+        ChatMessage(
+          error.code == 'UNAUTHORIZED'
+              ? 'Não foi possível validar sua sessão. Tente reenviar quando a conexão voltar.'
+              : _aiErrorMessageWithProvider(error),
+        ),
+      );
     } catch (_) {
+      if (!mounted) return;
+      _input.text = text;
+      _messages.add(
+        const ChatMessage(
+          'Não consegui confirmar esse comando. Reenvie a mesma mensagem para tentar novamente.',
+        ),
+      );
+    } finally {
+      session.sending = false;
       if (mounted) {
-        setState(
-          () => _messages.add(
-            const ChatMessage(
-              'Não consegui processar esse comando. Tente novamente.',
-            ),
-          ),
-        );
+        setState(() {});
         _scrollToLatestMessage();
       }
-    } finally {
-      if (mounted) setState(() => _sending = false);
     }
   }
-
-  Map<String, dynamic> _parse(String text) {
-    final source = text.toLowerCase();
-    final amount = _parseAmount(source);
-    final tagged = parseTaggedFinanceCommands(text);
-    if (tagged != null) return tagged;
-    final crypto = canonicalCryptoTicker(source);
-    if (crypto != null &&
-        (source.contains('comprei') ||
-            source.contains('cmprei') ||
-            source.contains('comprrei') ||
-            source.contains('adquiri') ||
-            source.contains('gastei') ||
-            source.contains('paguei') ||
-            source.contains('vendi') ||
-            source.contains('converti') ||
-            source.contains('troquei'))) {
-      return {
-        'intent': source.contains('vendi')
-            ? 'create_crypto_sale'
-            : source.contains('converti') || source.contains('troquei')
-            ? 'create_crypto_conversion'
-            : 'create_crypto_purchase',
-        'amount': amount,
-        'investment': crypto,
-        'description': crypto,
-      };
-    }
-    final marketAsset = canonicalMarketAssetName(source);
-    if (marketAsset != null &&
-        (source.contains('comprei') ||
-            source.contains('cmprei') ||
-            source.contains('comprrei') ||
-            source.contains('investi') ||
-            source.contains('apliquei') ||
-            source.contains('adquiri'))) {
-      return {
-        'intent': 'create_investment',
-        'amount': amount,
-        'investment': marketAsset,
-        'bank': canonicalBankName(source) ?? 'Carteira principal',
-        'description': marketAsset,
-      };
-    }
-    if ((source.contains('zerar') ||
-            source.contains('limpar') ||
-            source.contains('reiniciar')) &&
-        source.contains('conta')) {
-      return {'intent': 'reset_account'};
-    }
-    if (source.contains('gastei') ||
-        source.contains('paguei') ||
-        source.contains('comprei') ||
-        source.contains('cmprei') ||
-        source.contains('comprrei') ||
-        source.contains('adquiri')) {
-      return {
-        'intent': 'create_expense',
-        'amount': amount,
-        'description': cleanFinanceDescription(text, fallback: 'Despesa'),
-        'category': source.contains('mercado') ? 'Alimentação' : 'Outros',
-      };
-    }
-    if (source.contains('recebi') ||
-        source.contains('salário') ||
-        source.contains('salario')) {
-      final bank = canonicalBankName(source);
-      return {
-        'intent': 'create_income',
-        'amount': amount,
-        'description': source.contains('salário') || source.contains('salario')
-            ? 'Salário'
-            : bank == null
-            ? cleanFinanceDescription(text, fallback: 'Receita')
-            : 'Recebimento · $bank',
-        'category': 'Receitas',
-        'bank': bank,
-        'account': bank,
-      };
-    }
-    if (source.contains('vendi') || source.contains('saquei')) {
-      return {
-        'intent': 'create_crypto_sale',
-        'amount': amount,
-        'investment': source.contains('bitcoin') || source.contains('btc')
-            ? 'Bitcoin'
-            : 'Cripto',
-      };
-    }
-    if (source.contains('converti') ||
-        source.contains('conversão') ||
-        source.contains('conversao')) {
-      return {
-        'intent': 'create_crypto_conversion',
-        'amount': amount,
-        'investment': source.contains('bitcoin') || source.contains('btc')
-            ? 'Bitcoin'
-            : 'Cripto',
-      };
-    }
-    if (source.contains('bitcoin') ||
-        source.contains('btc') ||
-        source.contains('ethereum') ||
-        source.contains('eth')) {
-      return {
-        'intent': 'create_crypto_purchase',
-        'amount': amount,
-        'investment': source.contains('ethereum') || source.contains('eth')
-            ? 'Ethereum'
-            : 'Bitcoin',
-      };
-    }
-    if (source.contains('cdb') || source.contains('investi')) {
-      return {
-        'intent': 'create_investment',
-        'amount': amount,
-        'investment': source.contains('cdb') ? 'CDB' : 'Investimento',
-        'bank': 'Carteira principal',
-      };
-    }
-    return {'intent': 'query_summary'};
-  }
-
-  double? _parseAmount(String source) => parseFinanceAmount(source);
 
   void _apply(Map<String, dynamic> action) {
     final nestedActions = action['actions'];
@@ -688,14 +502,19 @@ class _ChatPageState extends State<ChatPage> {
       widget.onAccountReset();
       return;
     }
-    if (_token != null &&
-        '${action['intent']}'.startsWith('create_') &&
+    if ('${action['intent']}'.startsWith('create_') &&
         action['savedTransactionId'] == null) {
       return;
     }
     final amount = (action['amount'] as num?)?.toDouble();
     if (amount == null || amount <= 0) return;
-    final id = _key();
+    final id =
+        action['savedTransactionId'] as String? ??
+        SupabaseWebClient.newRequestId();
+    final instant = action['occurred_at'];
+    final date =
+        (instant is String ? DateTime.tryParse(instant) : null) ??
+        DateTime.now();
     switch (action['intent']) {
       case 'create_expense':
         final account = '${action['account'] ?? ''}'.toLowerCase();
@@ -706,7 +525,7 @@ class _ChatPageState extends State<ChatPage> {
             category: '${action['category'] ?? 'Outros'}',
             amount: amount,
             kind: EntryKind.expense,
-            date: DateTime.now(),
+            date: date,
             isCard: account.contains('cart'),
           ),
         );
@@ -719,7 +538,7 @@ class _ChatPageState extends State<ChatPage> {
             category: '${action['category'] ?? 'Receitas'}',
             amount: amount,
             kind: EntryKind.income,
-            date: DateTime.now(),
+            date: date,
             bank: action['bank'] as String? ?? action['account'] as String?,
           ),
         );
@@ -730,8 +549,8 @@ class _ChatPageState extends State<ChatPage> {
         );
         widget.onInvestmentCreated(
           InvestmentItem(
-            id: action['savedTransactionId'] as String? ?? id,
-            date: DateTime.now(),
+            id: id,
+            date: date,
             name: investmentName,
             institution: '${action['bank'] ?? 'Carteira principal'}',
             type: financeInvestmentType(investmentName),
@@ -743,8 +562,8 @@ class _ChatPageState extends State<ChatPage> {
       case 'create_crypto_purchase':
         widget.onCryptoCreated(
           CryptoItem(
-            id: action['savedTransactionId'] as String? ?? id,
-            date: DateTime.now(),
+            id: id,
+            date: date,
             asset: financeCryptoLabel('${action['investment'] ?? 'Cripto'}'),
             amount: amount,
             operation: 'Compra',
@@ -754,8 +573,8 @@ class _ChatPageState extends State<ChatPage> {
       case 'create_crypto_sale':
         widget.onCryptoCreated(
           CryptoItem(
-            id: action['savedTransactionId'] as String? ?? id,
-            date: DateTime.now(),
+            id: id,
+            date: date,
             asset: financeCryptoLabel('${action['investment'] ?? 'Cripto'}'),
             amount: amount,
             operation: 'Venda',
@@ -765,11 +584,12 @@ class _ChatPageState extends State<ChatPage> {
       case 'create_crypto_conversion':
         widget.onCryptoCreated(
           CryptoItem(
-            id: action['savedTransactionId'] as String? ?? id,
-            date: DateTime.now(),
+            id: id,
+            date: date,
             asset: financeCryptoLabel('${action['investment'] ?? 'Cripto'}'),
             amount: amount,
             operation: 'Conversão',
+            destination: action['destinationInvestment'] as String?,
           ),
         );
         return;
@@ -812,10 +632,10 @@ class _ChatPageState extends State<ChatPage> {
         '${financeCryptoLabel('${action['investment'] ?? 'Cripto'}')} · Compra registrada.',
       'create_crypto_sale' =>
         '${financeCryptoLabel('${action['investment'] ?? 'Cripto'}')} · Venda registrada.',
+      'create_crypto_conversion' => 'Conversão registrada.',
       'reset_account' =>
         'Vou pedir sua confirmação antes de zerar os valores da conta.',
-      _ =>
-        'Faça login para consultar dados sincronizados. Sem login, você pode testar lançamentos na sessão atual.',
+      _ => 'O assistente não retornou uma resposta para este comando.',
     };
   }
 
@@ -850,12 +670,6 @@ class _ChatPageState extends State<ChatPage> {
     return 'O provedor de IA recusou a solicitação.$detail';
   }
 
-  String _key() {
-    final raw = DateTime.now().microsecondsSinceEpoch.toRadixString(16);
-    final value = raw.substring(raw.length - 12).padLeft(12, '0');
-    return '00000000-0000-4000-8000-$value';
-  }
-
   @override
   Widget build(BuildContext context) {
     final compact = MediaQuery.sizeOf(context).width < 600;
@@ -886,20 +700,13 @@ class _ChatPageState extends State<ChatPage> {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    Text(
-                      _token == null
-                          ? 'Modo de teste · entre para salvar na sua conta'
-                          : 'Conta conectada · dados sincronizados',
-                      style: const TextStyle(color: Colors.white70),
+                    const Text(
+                      'Conta conectada · dados sincronizados',
+                      style: TextStyle(color: Colors.white70),
                     ),
                   ],
                 ),
               ),
-              if (_token == null)
-                OutlinedButton(
-                  onPressed: _authenticate,
-                  child: const Text('Entrar ou criar conta'),
-                ),
             ],
           ),
         ),
@@ -942,9 +749,11 @@ class _ChatPageState extends State<ChatPage> {
                       textInputAction: TextInputAction.newline,
                       minLines: 1,
                       maxLines: 5,
+                      maxLength: 2000,
                       decoration: const InputDecoration(
                         prefixIcon: Icon(Icons.alternate_email_rounded),
                         hintText: 'Digite @ para ver os comandos',
+                        counterText: '',
                       ),
                     ),
                   ),
