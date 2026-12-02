@@ -64,6 +64,3 @@ verify_jwt = true
 
 [functions.download]
 verify_jwt = false
-
-[functions.qr]
-verify_jwt = false
