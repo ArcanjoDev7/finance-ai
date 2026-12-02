@@ -13,11 +13,12 @@ A URL e a chave publicável ficam no cliente. Chaves privadas e de serviço deve
 
 ## Ordem de publicação
 
-Com a CLI vinculada ao projeto de produção, aplique as migrations antes de publicar a função Edge `chat`. A versão web usa essas duas atualizações para salvar lançamentos manuais e comandos.
+Com a Supabase CLI 3.x, informe o identificador de produção e aplique as migrations antes de publicar a função Edge `chat`. A versão web usa essas duas atualizações para salvar lançamentos manuais e comandos.
 
 ```sh
-supabase db push
-supabase functions deploy chat
+supabase db push --remote="$SUPABASE_PROJECT_REF" --dry-run --skip-vault
+supabase db push --remote="$SUPABASE_PROJECT_REF" --skip-vault
+supabase functions deploy chat --remote="$SUPABASE_PROJECT_REF" --use-api
 ```
 
 Em seguida, integre a alteração à `main` para publicar o Flutter Web. Confira o workflow em GitHub Actions e valide um lançamento manual e seu carregamento após atualizar a página.

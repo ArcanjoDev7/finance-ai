@@ -93,7 +93,7 @@ Deno.test("purchase, conversion and sale do not inflate net worth", () => {
       id: "2",
       transaction_type: "crypto_buy",
       amount_minor: 40000,
-      metadata: { investment: "BTC" },
+      metadata: { investment: "Bitcoin" },
     },
     {
       id: "3",
@@ -102,7 +102,7 @@ Deno.test("purchase, conversion and sale do not inflate net worth", () => {
       metadata: {
         intent: "create_crypto_conversion",
         investment: "BTC",
-        destinationInvestment: "ETH",
+        destinationInvestment: "Ethereum",
       },
     },
     {

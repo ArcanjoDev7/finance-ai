@@ -239,6 +239,13 @@ revoke execute on function public.reserve_finance_chat(uuid,uuid,text,uuid) from
 grant execute on function public.reserve_finance_chat(uuid,uuid,text,uuid) to service_role;
 
 
+-- Revalidate ownership when a relationship is assigned. Historical movements
+-- can still have a date, type, or deletion timestamp updated after archival.
+drop trigger transactions_assert_ownership on public.transactions;
+create trigger transactions_assert_ownership
+before insert or update of user_id,wallet_id,account_id,destination_account_id,category_id
+on public.transactions for each row execute function public.assert_transaction_ownership();
+
 -- Give conversions their own ledger type. Older rows carry the intent in
 -- metadata and can be reclassified even when the destination was not stored.
 update public.transactions

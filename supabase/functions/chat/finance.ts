@@ -207,7 +207,7 @@ export function isNonStatement(text: string) {
       .test(text);
 }
 
-function canonicalCryptoAssets(value: string) {
+function canonicalCryptoAssets(value: string, exactLabel = false) {
   const text = normalizeText(value);
   const assets: Array<[RegExp, string]> = [
     [/\b(bitcoin|biticoin|bitcon|btc)\b/, "BTC"],
@@ -230,10 +230,10 @@ function canonicalCryptoAssets(value: string) {
 
   return assets.flatMap(([pattern, ticker]) => {
     const match = pattern.exec(text);
-    if (!match) return [];
+    if (!match || (exactLabel && match[0] !== text.trim())) return [];
     // "sol" and "link" are also ordinary Portuguese words.
     if (
-      (ticker === "SOL" || ticker === "LINK") &&
+      !exactLabel && (ticker === "SOL" || ticker === "LINK") &&
       match[0] === ticker.toLowerCase() &&
       !new RegExp("\\b" + ticker + "\\b").test(value) &&
       !/\b(cripto|criptomoeda)\b/.test(text)
@@ -711,6 +711,12 @@ export function monthBounds(now: Date, offset = 0) {
   ];
 }
 
+function ledgerCryptoLabel(value: unknown): string | undefined {
+  const label = typeof value === "string" ? value.trim() : "";
+  if (!label) return undefined;
+  return canonicalCryptoAssets(label, true)[0] ?? label.toUpperCase();
+}
+
 export function ledgerTotals(rows: LedgerRow[], opening = 0) {
   let cash = opening;
   let investments = 0;
@@ -720,9 +726,14 @@ export function ledgerTotals(rows: LedgerRow[], opening = 0) {
   for (const row of rows) {
     const amount = Number(row.amount_minor);
     const type = row.transaction_type;
-    const source = row.metadata?.investment?.toUpperCase() ?? "CRIPTO";
-    if (row.metadata?.intent === "create_crypto_conversion") {
-      const destination = row.metadata.destinationInvestment?.toUpperCase();
+    const source = ledgerCryptoLabel(row.metadata?.investment) ?? "CRIPTO";
+    if (
+      type === "crypto_conversion" ||
+      row.metadata?.intent === "create_crypto_conversion"
+    ) {
+      const destination = ledgerCryptoLabel(
+        row.metadata?.destinationInvestment,
+      );
       if (destination) {
         applyCrypto(source, -amount);
         applyCrypto(destination, amount);

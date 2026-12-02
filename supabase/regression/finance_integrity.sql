@@ -10,6 +10,8 @@ declare
   items jsonb;
   manual_item jsonb;
   moved_id uuid;
+  archived_account uuid;
+  historical_conversion uuid;
 begin
   insert into auth.users(id) values(owner_id);
   action := public.reserve_finance_chat(owner_id,request_id,'Teste de lançamento');
@@ -55,6 +57,17 @@ begin
   assert (select expense_minor from public.monthly_reports
     where user_id=owner_id and currency_code='USD' and reference_month='2026-11-01') = 9000;
   assert (select expense_minor from public.monthly_summary(owner_id,'2026-11-01')) = 5000;
+
+  select t.account_id into archived_account from public.transactions t
+    where t.id=moved_id;
+  insert into public.transactions(user_id,wallet_id,account_id,amount_minor,
+    transaction_type,occurred_at,metadata)
+  select owner_id,t.wallet_id,archived_account,1500,'crypto_sell',t.occurred_at,
+    '{"intent":"create_crypto_conversion","investment":"Bitcoin"}'::jsonb
+  from public.transactions t where t.id=moved_id returning id into historical_conversion;
+  update public.accounts set deleted_at=now() where id=archived_account;
+  update public.transactions set transaction_type='crypto_conversion' where id=historical_conversion;
+  assert (select transaction_type::text from public.transactions where id=historical_conversion) = 'crypto_conversion';
 
   assert not has_function_privilege('authenticated',
     'public.save_finance_batch(uuid,uuid,jsonb,uuid,text)','execute');
