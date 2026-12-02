@@ -4,7 +4,7 @@ export function downloadUrl(): URL | null {
   try {
     const url = new URL(rawUrl);
     return url.protocol === 'https:' ? url : null;
-  } on TypeError {
+  } catch {
     return null;
   }
 }
